@@ -67,6 +67,11 @@ function splitLong(sentence: string, max: number): string[] {
 export interface SegmentOptions {
   /** The text starts with the chapter title on its own line. */
   hasTitle?: boolean;
+  /**
+   * One sentence per piece, so every sentence gets its own start time and the
+   * highlight can follow it exactly (setting "Exact sentence highlighting").
+   */
+  sentenceBySentence?: boolean;
 }
 
 export function toSegments(text: string, options: SegmentOptions = {}): TextSegment[] {
@@ -83,7 +88,7 @@ export function toSegments(text: string, options: SegmentOptions = {}): TextSegm
     let current = '';
     const flush = (pauseMs: number) => {
       if (!current) return;
-      segments.push({ text: current, pauseMs, paragraph: pIndex });
+      segments.push(options.sentenceBySentence ? { text: current, pauseMs, paragraph: pIndex, alone: true } : { text: current, pauseMs, paragraph: pIndex });
       current = '';
     };
     for (const sentence of sentences) {
@@ -91,7 +96,7 @@ export function toSegments(text: string, options: SegmentOptions = {}): TextSegm
       if (current && current.length + 1 + sentence.length > limit) flush(PAUSE_SENTENCE_MS);
       current = current ? `${current} ${sentence}` : sentence;
       // The very first piece is always one sentence, however short.
-      if (segments.length === 0) flush(PAUSE_SENTENCE_MS);
+      if (segments.length === 0 || options.sentenceBySentence) flush(PAUSE_SENTENCE_MS);
     }
     flush(PAUSE_SENTENCE_MS);
     if (segments.length > 0) {
@@ -123,6 +128,8 @@ export function groupSegments(segments: TextSegment[], maxChars: number): Segmen
       groups.length > 1 &&
       last.pauseMs <= PAUSE_SENTENCE_MS &&
       !segment.leadMs &&
+      !segment.alone &&
+      !last.alone &&
       last.text.length + 1 + segment.text.length <= maxChars;
     if (joinable) {
       // The group keeps the pause before its first piece; the engine speaks

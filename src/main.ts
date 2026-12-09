@@ -1,4 +1,4 @@
-import { Editor, MarkdownFileInfo, MarkdownView, Notice, Plugin, TFile, TFolder, debounce, normalizePath } from 'obsidian';
+import { Editor, EditorPosition, MarkdownFileInfo, MarkdownView, Notice, Plugin, TFile, TFolder, debounce, normalizePath } from 'obsidian';
 import { AudioCache } from './modules/audio-cache';
 import { AudioPlaybackManager } from './modules/audio-playback';
 import { isBuiltinVoiceInstalled } from './modules/builtin-voice';
@@ -137,14 +137,31 @@ export default class TtsChapterReaderPlugin extends Plugin {
     this.registerCommands();
     this.registerNoteEvents();
 
-    // Ctrl+Alt+click (Cmd+Alt on Mac) on a paragraph reads the note from there.
+    // Ctrl+Alt+click (Cmd+Alt on Mac) on a sentence reads the note from there,
+    // or jumps there when this note is already playing.
     this.registerDomEvent(document, 'click', (evt: MouseEvent) => {
       if (!evt.altKey || !(evt.ctrlKey || evt.metaKey)) return;
       if (!(evt.target instanceof HTMLElement) || !evt.target.closest('.cm-content')) return;
       const editor = this.app.workspace.activeEditor?.editor;
       if (!editor) return;
       evt.preventDefault();
-      void this.readFromCursor(editor);
+      // The clicked point itself: the modifier keys may leave the cursor elsewhere.
+      const offset = editorView(editor)?.posAtCoords({ x: evt.clientX, y: evt.clientY });
+      void this.readFromCursor(editor, offset === null || offset === undefined ? undefined : editor.offsetToPos(offset));
+    });
+
+    // Scrolling or moving through the note pauses the marker's own scrolling for a few seconds.
+    const scrolled = (evt: Event) => {
+      if (evt.target instanceof Element && evt.target.closest('.cm-scroller')) this.readingMarker.userScrolled();
+    };
+    this.registerDomEvent(document, 'wheel', scrolled, { passive: true });
+    this.registerDomEvent(document, 'touchmove', scrolled, { passive: true });
+    this.registerDomEvent(document, 'keydown', (evt: KeyboardEvent) => {
+      if (/^(Page(Up|Down)|Home|End|Arrow(Up|Down))$/.test(evt.key)) scrolled(evt);
+    });
+    // A press on the scrollbar lands on the scroller itself, not on the text.
+    this.registerDomEvent(document, 'pointerdown', (evt: PointerEvent) => {
+      if (evt.target instanceof Element && evt.target.classList.contains('cm-scroller')) this.readingMarker.userScrolled();
     });
 
     // Asking once makes the operating system hand over its voice list, so it
@@ -568,7 +585,11 @@ export default class TtsChapterReaderPlugin extends Plugin {
 
   private markReading(session: ChapterSession, index: number, time: number): void {
     const lines = session.positionLines(index, time);
-    if (!lines) return;
+    if (!lines) {
+      // Not known yet (a chapter's read-along still loading): no mark rather than the last chapter's.
+      this.readingMarker.clear();
+      return;
+    }
     const view = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (!view || view.file?.path !== this.sessionFile?.path) {
       this.readingMarker.clear();
@@ -683,7 +704,7 @@ export default class TtsChapterReaderPlugin extends Plugin {
     filterMarkdown(markdown, this.settings.textFiltering, this.settings.symbolReplacement);
 
   /** Resolves true when reading started. */
-  async readNoteAloud(editor?: Editor, view?: MarkdownView | MarkdownFileInfo, filePath?: string, startLine?: number): Promise<boolean> {
+  async readNoteAloud(editor?: Editor, view?: MarkdownView | MarkdownFileInfo, filePath?: string, startLine?: number, startCh?: number): Promise<boolean> {
     const file = filePath ? this.app.vault.getFileByPath(filePath) : this.app.workspace.getActiveFile();
     if (!file || file.extension !== 'md') {
       if (this.settings.showNotices) new Notice('Open a note to read it aloud.');
@@ -703,18 +724,36 @@ export default class TtsChapterReaderPlugin extends Plugin {
       return this.session !== null;
     }
 
-    if (!(await this.voiceReady(() => void this.readNoteAloud(undefined, undefined, file.path, startLine)))) return false;
+    if (!(await this.voiceReady(() => void this.readNoteAloud(undefined, undefined, file.path, startLine, startCh)))) return false;
 
     this.audioManager.stopPlayback();
     const gen = ++this.readGen;
     const outdated = () => gen !== this.readGen || !this.alive;
 
     if (this.settings.personalOptions && this.settings.externalChapters.enabled) {
-      const remote = new RemoteChapterSession(() => this.settings, file.path, this.audioManager, () => this.pushChapterUI());
+      const remote = new RemoteChapterSession(
+        () => this.settings,
+        file.path,
+        this.audioManager,
+        () => this.pushChapterUI(),
+        () => this.sessionMarkdown(),
+      );
       try {
         if (await remote.load()) {
           if (outdated()) return false;
-          return this.openSession(remote, file);
+          if (startLine === undefined) return this.openSession(remote, file);
+          // "From here": German notes stay on the server, which translates them, and
+          // start at the cursor's sentence once its chapter is recorded. Other notes
+          // read locally.
+          if (remote.hasGerman) {
+            const at = await remote.locate(startLine, await this.noteText(file), startCh);
+            if (outdated()) {
+              remote.destroy();
+              return false;
+            }
+            return this.openSession(remote, file, at);
+          }
+          remote.destroy();
         }
       } catch {
         // Chapter server down or note outside its vault: read it locally.
@@ -745,15 +784,19 @@ export default class TtsChapterReaderPlugin extends Plugin {
       if (this.settings.showNotices) new Notice('There is nothing to read in this note.');
       return false;
     }
-    const ready = await this.translationReady(session, () => void this.readNoteAloud(undefined, undefined, file.path));
+    const ready = await this.translationReady(session, () => void this.readNoteAloud(undefined, undefined, file.path, startLine, startCh));
     if (!ready || outdated()) {
       session.destroy();
       if (!ready) this.noteOverrides = {};
       return false;
     }
     if (startLine !== undefined) {
-      // From a paragraph: its chapter, and into it as far as the recording allows.
-      const at = session.locate(startLine);
+      // From a sentence: its chapter, and into it as far as the recording allows.
+      const at = await session.locate(startLine, await this.noteText(file), startCh);
+      if (outdated()) {
+        session.destroy();
+        return false;
+      }
       return this.openSession(session, file, at ? { index: at.index, time: at.time ?? 0 } : null);
     }
     const resume = this.resumePoint(session);
@@ -764,16 +807,44 @@ export default class TtsChapterReaderPlugin extends Plugin {
     return started;
   }
 
-  /** Read the note from the paragraph under the cursor (chapters and all). */
-  async readFromCursor(editor: Editor): Promise<void> {
+  /** Read the note from the sentence under the cursor (chapters and all); in the note already playing, jump there. */
+  async readFromCursor(editor: Editor, at: EditorPosition = editor.getCursor()): Promise<void> {
     const file = this.app.workspace.getActiveFile();
     if (file && file.extension === 'md') {
-      await this.readNoteAloud(undefined, undefined, file.path, editor.getCursor().line);
+      const { line, ch } = at;
+      const session = this.session;
+      if (session && this.sessionFile?.path === file.path && this.audioManager.isActive() && (await this.jumpWithin(session, editor.getValue(), line, ch))) return;
+      await this.readNoteAloud(undefined, undefined, file.path, line, ch);
       return;
     }
     const lastLine = editor.lastLine();
-    const text = editor.getRange(editor.getCursor(), { line: lastLine, ch: editor.getLine(lastLine).length });
+    const text = editor.getRange(at, { line: lastLine, ch: editor.getLine(lastLine).length });
     await this.readText(text, 'From cursor');
+  }
+
+  /** Move the playing session to the sentence at `line`/`ch`. False when that spot is in no chapter. */
+  private async jumpWithin(session: ChapterSession, markdown: string, line: number, ch: number): Promise<boolean> {
+    const at = await session.locate(line, markdown, ch);
+    if (!at || session !== this.session) return false;
+    if (at.index === session.currentIndex && at.time !== null) {
+      this.audioManager.seekPlayback(at.time);
+      if (this.audioManager.isPlaybackPaused()) this.audioManager.resumePlayback();
+    } else {
+      this.audioManager.jumpToChapter(at.index, at.time ?? undefined);
+    }
+    return true;
+  }
+
+  /** The note's text, from its open editor when it has one (unsaved edits included). */
+  private async noteText(file: TFile): Promise<string> {
+    const openEditor = this.app.workspace.getActiveFile()?.path === file.path ? this.app.workspace.activeEditor?.editor : undefined;
+    return openEditor ? openEditor.getValue() : this.app.vault.cachedRead(file);
+  }
+
+  /** The note being read as the active editor shows it; null when another note (or none) is in front. */
+  private sessionMarkdown(): string | null {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    return view && this.sessionFile && view.file?.path === this.sessionFile.path ? view.editor.getValue() : null;
   }
 
   /** Read loose text (a selection, a sample): chapters at its headings, but no favorite/hidden marks. */

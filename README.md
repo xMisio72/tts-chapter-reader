@@ -30,8 +30,8 @@ Reading starts by itself once the voice is ready.
 - **Starts fast.** Playback begins after the first sentence while the rest of the chapter is still being recorded. Later chapters are recorded in the background.
 - **Speed from 0.5x to 3x** with natural pitch. A speaker icon in the controls holds the plugin's own volume: click for the slider, scroll on it to nudge, click the percentage to mute and unmute (back to the level you had), so notes can play quietly next to music or a call.
 - **Favorites and hidden chapters.** Star the chapters you like; hide the ones playback should skip.
-- **Follows along.** The paragraph being read is marked in the note, the words being spoken inside it a shade stronger, and both are kept in view (Settings → Player → Follow the reading in the note).
-- **Start where you click.** Ctrl+Alt+click a paragraph (Cmd+Alt on Mac), or use "Read aloud from here", and the note starts at that paragraph's chapter, right at the paragraph when it is already recorded.
+- **Follows along, sentence by sentence.** The paragraph being read is marked in the note and the sentence being spoken inside it a shade stronger, and both are kept in view. Scroll away and it waits a few seconds before following again (Settings → Player → Follow the reading in the note). Free voices record one sentence at a time, so the marked sentence is the one you hear; in a translated chapter the mark is placed by how far into the paragraph the voice is.
+- **Start where you click.** Ctrl+Alt+click a sentence (Cmd+Alt on Mac), or use "Read aloud from here", and the note starts there once its chapter is recorded. While the note is playing, the same click jumps to that sentence.
 - **Picks up where you stopped.** Open a note you listened to before and it continues at the chapter and second where you left off. Reading a note to the end starts it from the top next time.
 - **Reading list.** Right-click a note or folder → "Add to the reading list"; the player shows what is up next and goes on with it when the current note ends. "Read the notes this note links to" turns a note of links (your daily list) into a reading list in one go.
 - **Read a selection** or **read from the cursor** when you do not want the whole note. Headings inside the selection still become chapters; only favorites and hidden marks need the whole note.
@@ -129,6 +129,7 @@ All commands are in the command palette; none has a default hotkey, so you can a
 - The first sentence after starting Obsidian takes a few seconds while the natural voice loads. After that, new text starts within a second or two on a graphics card. Without a graphics card it is slower; a fast processor still keeps up with playback at normal speed.
 - If the natural voice sounds wrong on your graphics card, set **Run on** to **Processor**.
 - Every chapter starts with 0.7 s of silence so its first words are easy to catch at high speeds. If you would rather not have it, turn off **Pause at the start of each chapter** under Player.
+- If the voice sounds less fluent sentence by sentence, turn off **Exact sentence highlighting** under Player: sentences are then recorded in groups and the marked sentence is estimated. Chapters recorded before version 1.3.0 keep their estimated mark until they are recorded again.
 
 ## Credits and licenses
 

@@ -118,6 +118,8 @@ export interface PluginSettings {
   favoritesOnly: boolean;
   /** Mark the paragraph being read in the note and keep it in view. */
   followReading: boolean;
+  /** Free voices record one sentence at a time, so the marked sentence is exact (else estimated). */
+  exactSentences: boolean;
   /** Where listening stopped, per note path, so it can go on from there. */
   positions: Record<string, ReadingPosition>;
   /** Notes (vault paths) to read one after another when the current one ends. */
@@ -188,6 +190,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   playerMini: false,
   favoritesOnly: false,
   followReading: true,
+  exactSentences: true,
   positions: {},
   queue: [],
   showNotices: true,

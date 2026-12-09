@@ -212,7 +212,8 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
         heading: 'Player',
         items: [
           { name: 'Speed', desc: 'From 0.5x to 3x.', control: { type: 'slider', key: 'playbackSpeed', min: 0.5, max: 3, step: 0.1, displayFormat: (v) => `${v.toFixed(1)}x` } },
-          { name: 'Follow the reading in the note', desc: 'Marks the paragraph being read and keeps it in view while the note is open in an editor.', control: { type: 'toggle', key: 'followReading' } },
+          { name: 'Follow the reading in the note', desc: 'Marks the paragraph and the sentence being read and keeps them in view while the note is open in an editor. After you scroll yourself it waits a few seconds before following again.', control: { type: 'toggle', key: 'followReading' } },
+          { name: 'Exact sentence highlighting', desc: 'Free voices record one sentence at a time, so the marked sentence is the one you hear. Turn it off if the voice sounds less fluent: sentences are then recorded in groups and the mark is estimated. A chapter is recorded again the first time it plays after switching off.', control: { type: 'toggle', key: 'exactSentences' } },
           {
             name: 'Pause at the start of each chapter',
             desc: 'A short silence (0.7 s) before the first words of every chapter, which makes them easier to catch at higher speeds. Recordings with and without the pause are both kept; a chapter is recorded again the first time it plays after switching.',
@@ -291,7 +292,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
       else this.plugin.uiManager.removeStatusBarButton();
     }
     if (key === 'followReading' && !value) this.plugin.readingMarker.clear();
-    if (key === 'pauseAtChapterStart') await this.plugin.refreshSession();
+    if (key === 'pauseAtChapterStart' || key === 'exactSentences') await this.plugin.refreshSession();
     // The engine and the translation mode decide which blocks are shown.
     if (key === 'engine' || key === 'translation.mode' || key === 'symbolReplacement.language') this.declarativeUpdate();
   }
@@ -877,12 +878,23 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Follow the reading in the note')
-      .setDesc('Marks the paragraph being read and keeps it in view while the note is open in an editor.')
+      .setDesc('Marks the paragraph and the sentence being read and keeps them in view while the note is open in an editor. After you scroll yourself it waits a few seconds before following again.')
       .addToggle((toggle) =>
         toggle.setValue(this.settings.followReading).onChange(async (value) => {
           this.settings.followReading = value;
           await this.save();
           if (!value) this.plugin.readingMarker.clear();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName('Exact sentence highlighting')
+      .setDesc('Free voices record one sentence at a time, so the marked sentence is the one you hear. Turn it off if the voice sounds less fluent: sentences are then recorded in groups and the mark is estimated. A chapter is recorded again the first time it plays after switching off.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.settings.exactSentences).onChange(async (value) => {
+          this.settings.exactSentences = value;
+          await this.save();
+          await this.plugin.refreshSession();
         }),
       );
 

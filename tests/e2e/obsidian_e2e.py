@@ -83,6 +83,7 @@ def setup():
       // Player state that would hide the chapter list or change recordings.
       p.settings.playerMini = false; p.settings.favoritesOnly = false; p.settings.pauseAtChapterStart = false;
       p.settings.queue = []; p.settings.positions = {};
+      p.settings.followReading = true; p.settings.exactSentences = true;
       await p.saveSettings();
       await T.openNote(%s);
       return true;
@@ -197,6 +198,53 @@ def check_rerecord():
     """)
     assert r["cached"] and r["duration"] > 1, r
     return "chapter recorded again on request"
+
+
+def check_read_along():
+    """Exact sentences: a recorded piece per sentence, the marker follows the sentence, Ctrl+Alt+click jumps to one."""
+    r = js("""
+      const p = T.P(); const s = p.session; const a = p.audioManager;
+      const marked = () => [...document.querySelectorAll('.tcr-reading-words')].map(e => e.textContent).join('');
+      // Beta: its title, then "The second chapter talks about bridges." and "It has two sentences."
+      s.play(2); await T.until(() => T.state().idx === 2 && T.playing(), 8000, 'chapter Beta');
+      const beta = s.chapters[2];
+      // The encoder's final flush repeats the last segment's mark; count pieces by segment.
+      const pieces = new Set(beta.marks.map(m => m.segment)).size, sentences = beta.segments.length;
+      const second = beta.marks[1].end;
+      a.seekPlayback(second + 0.3);
+      await T.until(() => marked().includes('It has two sentences'), 5000, 'marker on the second sentence');
+      const markedSecond = marked();
+      // Ctrl+Alt+click on the second sentence while Beta plays from its start: jumps, no restart.
+      a.seekPlayback(0); await T.sleep(300);
+      const editor = app.workspace.activeEditor.editor;
+      const lineOf = (needle) => [...Array(editor.lineCount()).keys()].find(i => editor.getLine(i).includes(needle));
+      const line = lineOf('It has two sentences');
+      const ch = editor.getLine(line).indexOf('It has');
+      await p.readFromCursor(editor, { line, ch: ch + 2 });
+      await T.sleep(300);
+      const jumped = { idx: T.state().idx, t: a.audio.currentTime };
+      // Into another chapter.
+      const gamma = lineOf('third chapter');
+      await p.readFromCursor(editor, { line: gamma, ch: 4 });
+      await T.until(() => T.state().idx === 3 && T.playing(), 8000, 'jump to Gamma');
+      // Switching exact sentences off asks for grouped recordings (another hash); on again finds these.
+      // Paused, not stopped: stopping ends the session.
+      a.pausePlayback(); await T.sleep(200);
+      const before = s.chapters.map(c => c.hash);
+      p.settings.exactSentences = false; await p.refreshSession();
+      await T.until(() => T.P().session.chapters[2].hash !== before[2], 5000, 'grouped hashes');
+      const grouped = T.P().session.chapters.map(c => c.cached);
+      p.settings.exactSentences = true; await p.refreshSession();
+      await T.until(() => T.P().session.chapters[2].hash === before[2], 5000, 'hashes back');
+      await p.saveSettings();
+      a.resumePlayback(); await T.until(T.playing, 8000, 'playing again');
+      return { pieces, sentences, second, markedSecond, jumped, grouped };
+    """)
+    assert r["pieces"] == r["sentences"] == 3, r
+    assert "It has two sentences" in r["markedSecond"] and "bridges" not in r["markedSecond"], r["markedSecond"]
+    assert r["jumped"]["idx"] == 2 and abs(r["jumped"]["t"] - r["second"]) < 0.4, r
+    assert r["grouped"] == [False, False, False, False], r["grouped"]
+    return f"3 pieces for 3 sentences; marker on the second sentence; Ctrl+Alt+click jumped to {r['jumped']['t']:.2f}s (sentence starts {r['second']:.2f}s)"
 
 
 def check_selection():
@@ -475,6 +523,7 @@ CHECKS = {
     "advance": check_auto_advance,
     "edit": check_edit,
     "rerecord": check_rerecord,
+    "readalong": check_read_along,
     "selection": check_selection,
     "system": check_system_voice,
     "cpu": check_cpu,

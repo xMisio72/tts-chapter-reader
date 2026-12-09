@@ -12,7 +12,43 @@ import type { SegmentMark } from '../shared/idb';
 import type { TextSegment } from '../shared/protocol';
 import { CHAPTER_LEAD_MS, SENTENCE_END, estimateSeconds, toSegments, withChapterLead } from './text-segments';
 import { cachedTranslation, storeTranslation, translateText, type Translator } from './translators';
+import { noteWordRanges, wordsOf, type Spoken } from './read-along';
+import { locateSentence } from './text-locate';
 import { JobCancelled, type CancelToken } from './tts-worker-client';
+
+/**
+ * A recording's pieces: when each starts and ends, and the segments [from, to)
+ * it holds. The encoder's final flush repeats the last piece's segment with a
+ * later end; that only extends the piece, it is not one of its own.
+ */
+export function piecesOf(marks: SegmentMark[], segmentCount: number): { start: number; end: number; from: number; to: number }[] {
+  const out: { start: number; end: number; from: number; to: number }[] = [];
+  for (const mark of marks) {
+    const last = out[out.length - 1];
+    if (last && mark.segment <= last.from) {
+      last.end = Math.max(last.end, mark.end);
+      continue;
+    }
+    if (last) last.to = mark.segment;
+    out.push({ start: last ? last.end : 0, end: mark.end, from: mark.segment, to: segmentCount });
+  }
+  return out;
+}
+
+/**
+ * The segments a saved recording's marks were counted against: the current way
+ * (`exact`), unless the marks count other pieces, which means the recording
+ * was made with sentences grouped (before "Exact sentence highlighting").
+ */
+export function segmentsForMarks(build: (exact: boolean) => TextSegment[], exact: boolean, marks: SegmentMark[] | null): TextSegment[] {
+  const segments = build(exact);
+  if (!exact || !marks?.length || new Set(marks.map((m) => m.segment)).size === segments.length) return segments;
+  return build(false);
+}
+
+function countWords(text: string): number {
+  return wordsOf(text).length;
+}
 
 function paragraphCount(text: string): number {
   return text.split(/\n\s*\n/).filter((p) => p.trim().length > 0).length;
@@ -64,10 +100,14 @@ export interface ChapterSession {
   spokenText(): string;
   /** Note lines [from, to] being read at `time` seconds into chapter `i`; null when unknown. */
   positionLines(i: number, time: number): [number, number] | null;
-  /** The words being spoken at `time` seconds into chapter `i` (one recorded piece), when known. */
-  positionSentence?(i: number, time: number): string | null;
-  /** The chapter that contains note line `line`, and the time in it where that paragraph starts (null: unknown, start of chapter). */
-  locate(line: number): { index: number; time: number | null } | null;
+  /** The words being spoken at `time` seconds into chapter `i`, inside the lines positionLines gives, when known. */
+  positionSentence?(i: number, time: number): Spoken;
+  /**
+   * The chapter that contains note line `line`, and the time in it where the
+   * sentence at column `ch` starts (the paragraph's start without `ch`; null:
+   * unknown, start of chapter). `markdown` is the note as the editor shows it.
+   */
+  locate(line: number, markdown?: string, ch?: number): Promise<{ index: number; time: number | null } | null>;
   /** Begin at chapter `index` (default: the first playable one), `time` seconds in when known. False when nothing may play. */
   start(index?: number, time?: number): boolean;
   /** Every language other than English in the note. */
@@ -241,7 +281,7 @@ export class LocalChapterSession implements ChapterSession {
         endLine: part.endLine,
         // A translation has its own paragraphs; they match the note's only when the count agrees.
         paragraphLines: translated && part.paragraphLines && part.paragraphLines.length !== paragraphCount(text) ? null : part.paragraphLines,
-        segments: this.segmentsFor(text, part.hasTitle),
+        segments: this.segmentsMatching(text, part.hasTitle, meta?.marks ?? null),
         marks: meta?.marks ?? null,
         translating: this.translating.has(this.translatingKey(part.key, part.text, translation.translator?.id() ?? '')),
       });
@@ -261,8 +301,24 @@ export class LocalChapterSession implements ChapterSession {
     return out;
   }
 
-  private segmentsFor(text: string, hasTitle: boolean): TextSegment[] {
-    const segments = toSegments(text, { hasTitle });
+  /** Free voices record one sentence at a time when exact highlighting is on; billed ones keep fewer, bigger requests. */
+  private sentenceBySentence(engine: Engine | null): boolean {
+    return this.deps.getSettings().exactSentences && !!engine && !engine.metered;
+  }
+
+  /**
+   * The pieces a saved recording's marks count. A recording from before
+   * "Exact sentence highlighting" (same hash, see fingerprint) numbers its
+   * marks by the grouped pieces of that time; one piece per sentence would
+   * point every mark at the wrong sentence. When nothing was grouped the two
+   * ways give the same list, so the count settles it.
+   */
+  private segmentsMatching(text: string, hasTitle: boolean, marks: SegmentMark[] | null): TextSegment[] {
+    return segmentsForMarks((exact) => this.segmentsFor(text, hasTitle, exact), this.sentenceBySentence(this.deps.getEngine()), marks);
+  }
+
+  private segmentsFor(text: string, hasTitle: boolean, sentenceBySentence = this.sentenceBySentence(this.deps.getEngine())): TextSegment[] {
+    const segments = toSegments(text, { hasTitle, sentenceBySentence });
     return this.deps.getSettings().pauseAtChapterStart ? withChapterLead(segments) : segments;
   }
 
@@ -271,54 +327,122 @@ export class LocalChapterSession implements ChapterSession {
     if (!c) return null;
     const whole: [number, number] = [c.line, c.endLine];
     if (!c.marks || !c.paragraphLines) return whole;
-    const piece = c.marks.find((m) => time < m.end) ?? c.marks[c.marks.length - 1];
-    const paragraph = piece ? c.segments[piece.segment]?.paragraph : undefined;
+    const pieces = piecesOf(c.marks, c.segments.length);
+    const piece = pieces.find((p) => time < p.end) ?? pieces[pieces.length - 1];
+    const paragraph = piece ? c.segments[piece.from]?.paragraph : undefined;
     return paragraph !== undefined && c.paragraphLines[paragraph] ? c.paragraphLines[paragraph] : whole;
   }
 
-  positionSentence(i: number, time: number): string | null {
+  positionSentence(i: number, time: number): Spoken {
     const c = this.chapters[i];
     if (!c?.marks?.length || !c.paragraphLines) return null;
-    const found = c.marks.findIndex((m) => time < m.end);
-    const piece = found < 0 ? c.marks.length - 1 : found;
-    // A recorded piece spans the segments from its mark up to the next mark's.
-    const from = c.marks[piece].segment;
-    const to = c.marks[piece + 1]?.segment ?? c.segments.length;
-    const text = c.segments.slice(from, to).map((s) => s.text).join(' ').trim();
+    const pieces = piecesOf(c.marks, c.segments.length);
+    const piece = pieces.find((p) => time < p.end) ?? pieces[pieces.length - 1];
+    const from = piece.from;
+    const text = c.segments.slice(piece.from, piece.to).map((s) => s.text).join(' ').trim();
     if (!text) return null;
     // Within a piece the voice keeps a steady pace, so how far into the piece we
     // are says which of its sentences is being spoken.
-    const start = piece > 0 ? c.marks[piece - 1].end : 0;
-    const length = c.marks[piece].end - start;
-    const progress = length > 0 ? Math.min(1, Math.max(0, (time - start) / length)) : 0;
+    const length = piece.end - piece.start;
+    const progress = length > 0 ? Math.min(1, Math.max(0, (time - piece.start) / length)) : 0;
     const sentences = text.split(new RegExp(SENTENCE_END.source)).filter((s) => s.trim());
     let seen = 0;
-    for (const sentence of sentences) {
-      seen += sentence.length + 1;
-      if (seen / (text.length + 1) > progress) return sentence;
+    let sentence = sentences[sentences.length - 1] ?? text;
+    for (const s of sentences) {
+      seen += s.length + 1;
+      if (seen / (text.length + 1) > progress) {
+        sentence = s;
+        break;
+      }
     }
-    return sentences[sentences.length - 1] ?? text;
+    const paragraph = c.segments[from]?.paragraph;
+    const inParagraph = c.segments.map((s, k) => ({ s, k })).filter((x) => x.s.paragraph === paragraph);
+    const earlier = sentences.slice(0, sentences.indexOf(sentence));
+    if (!c.translated) {
+      // What the paragraph says before it, so a short sentence ("No.") is looked for after those words.
+      return { sentence, after: [...inParagraph.filter((x) => x.k < from).map((x) => x.s.text), ...earlier] };
+    }
+    // A translation is not in the note: mark the sentence's share of its paragraph instead.
+    const total = countWords(inParagraph.map((x) => x.s.text).join(' '));
+    if (!total) return null;
+    const before = countWords(inParagraph.filter((x) => x.k < from).map((x) => x.s.text).join(' ')) + countWords(earlier.join(' '));
+    return { share: [before / total, Math.min(1, (before + countWords(sentence)) / total)] };
   }
 
-  locate(line: number): { index: number; time: number | null } | null {
-    const c = this.chapters.find((ch) => line >= ch.line && line <= ch.endLine && !ch.empty);
+  locate(line: number, markdown?: string, ch?: number): Promise<{ index: number; time: number | null } | null> {
+    return Promise.resolve(this.locateNow(line, markdown, ch));
+  }
+
+  private locateNow(line: number, markdown?: string, ch?: number): { index: number; time: number | null } | null {
+    const c = this.chapters.find((chapter) => line >= chapter.line && line <= chapter.endLine && !chapter.empty);
     if (!c) return null;
-    if (!c.marks || !c.paragraphLines) return { index: c.i, time: null };
+    if (!c.marks?.length || !c.paragraphLines) return { index: c.i, time: null };
     const paragraph = c.paragraphLines.findIndex(([from, to]) => line >= from && line <= to);
     if (paragraph < 0) return { index: c.i, time: null };
-    const firstSegment = c.segments.findIndex((s) => s.paragraph === paragraph);
-    const pieceIndex = c.marks.findIndex((m) => m.segment >= firstSegment);
-    if (firstSegment < 0 || pieceIndex < 0) return { index: c.i, time: null };
-    return { index: c.i, time: pieceIndex === 0 ? 0 : c.marks[pieceIndex - 1].end };
+    const inParagraph = c.segments.map((s, k) => ({ s, k })).filter((x) => x.s.paragraph === paragraph);
+    if (inParagraph.length === 0) return { index: c.i, time: null };
+    const segment =
+      markdown !== undefined && ch !== undefined ? this.segmentAt(c, inParagraph, c.paragraphLines[paragraph], markdown, line, ch) : inParagraph[0].k;
+
+    // The recorded piece holding that segment.
+    const piece = piecesOf(c.marks, c.segments.length).find((p) => segment >= p.from && segment < p.to);
+    if (!piece) return { index: c.i, time: null };
+    // A piece of several sentences: the voice keeps a steady pace, so the segment's share of the text says when it starts.
+    const pieceSegments = c.segments.slice(piece.from, piece.to);
+    const total = pieceSegments.reduce((sum, s) => sum + s.text.length + 1, 0);
+    const before = pieceSegments.slice(0, segment - piece.from).reduce((sum, s) => sum + s.text.length + 1, 0);
+    return { index: c.i, time: total > 0 ? piece.start + (before / total) * (piece.end - piece.start) : piece.start };
+  }
+
+  /** The spoken piece of a paragraph that holds note line `line`, column `ch`. */
+  private segmentAt(c: LocalChapter, inParagraph: { s: TextSegment; k: number }[], [from, to]: [number, number], markdown: string, line: number, ch: number): number {
+    const lines = markdown.split('\n');
+    const text = lines.slice(from, to + 1).join('\n');
+    let offset = ch;
+    for (let i = from; i < line; i++) offset += (lines[i]?.length ?? 0) + 1;
+    if (!c.translated) {
+      // Each piece is searched after the previous one, so a short sentence ("Now.") is not found inside an earlier one.
+      let hit = inParagraph[0].k;
+      let pos = 0;
+      for (const { s, k } of inParagraph) {
+        const found = locateSentence(text.slice(pos), s.text);
+        if (!found) continue;
+        if (pos + found[0] > offset) break;
+        hit = k;
+        pos += found[1];
+      }
+      return hit;
+    }
+    // A translation is not in the note: go by how far into the paragraph the spot is.
+    const words = noteWordRanges(text);
+    const share = words.length > 0 ? words.filter(([start]) => start < offset).length / words.length : 0;
+    const counts = inParagraph.map((x) => countWords(x.s.text));
+    const target = share * counts.reduce((a, b) => a + b, 0);
+    let seen = 0;
+    for (const [n, count] of counts.entries()) {
+      seen += count;
+      if (seen > target) return inParagraph[n].k;
+    }
+    return inParagraph[inParagraph.length - 1].k;
   }
 
   foreignLanguage(): string | null {
     return this.chapters.find((c) => c.lang && !c.empty)?.lang ?? null;
   }
 
-  /** What a recording depends on besides the text: the voice, and whether the chapter starts with a pause. */
+  /**
+   * What a recording depends on besides the text: the voice, whether the
+   * chapter starts with a pause, and for free voices whether sentences were
+   * recorded in groups. Sentence by sentence is the default and adds nothing,
+   * so recordings made before it existed are still found: segmentsMatching()
+   * reads their marks the grouped way, and their highlight stays estimated.
+   * Turning it off records the grouped version again.
+   */
   private fingerprint(engine: Engine): string {
-    return this.deps.getSettings().pauseAtChapterStart ? `${engine.fingerprint()}:start${CHAPTER_LEAD_MS}` : engine.fingerprint();
+    let print = engine.fingerprint();
+    if (this.deps.getSettings().pauseAtChapterStart) print += `:start${CHAPTER_LEAD_MS}`;
+    if (!engine.metered && !this.sentenceBySentence(engine)) print += ':grouped';
+    return print;
   }
 
   private segments(chapter: LocalChapter) {

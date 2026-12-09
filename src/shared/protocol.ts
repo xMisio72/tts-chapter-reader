@@ -15,6 +15,8 @@ export interface TextSegment {
   leadMs?: number;
   /** Which paragraph of the chapter text it comes from (0-based). */
   paragraph?: number;
+  /** Recorded on its own, never joined with its neighbours (one sentence, for exact highlighting). */
+  alone?: boolean;
 }
 
 export type WorkerRequest =
