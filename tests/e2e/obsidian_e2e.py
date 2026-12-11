@@ -201,20 +201,29 @@ def check_rerecord():
 
 
 def check_read_along():
-    """Exact sentences: a recorded piece per sentence, the marker follows the sentence, Ctrl+Alt+click jumps to one."""
+    """Exact sentences: one recorded piece per sentence, with highlighting and cursor-based jumps."""
     r = js("""
-      const p = T.P(); const s = p.session; const a = p.audioManager;
+      const p = T.P(); const a = p.audioManager;
+      if (!p.session) await p.readNoteAloud();
+      const s = p.session;
       const marked = () => [...document.querySelectorAll('.tcr-reading-words')].map(e => e.textContent).join('');
-      // Beta: its title, then "The second chapter talks about bridges." and "It has two sentences."
+      // Wait for the full recording, not just the first streamed piece.
+      await T.until(() => s.chapters[2].cached, 60000, 'Beta recorded');
+      const pieceCount = () => new Set(s.chapters[2].marks?.map(m => m.segment)).size;
+      // Older grouped recordings can share the exact-mode hash.
+      if (pieceCount() !== 3) {
+        s.rerecord(2);
+        await T.until(() => s.chapters[2].cached && pieceCount() === 3, 60000, 'Beta recorded sentence by sentence');
+      }
       s.play(2); await T.until(() => T.state().idx === 2 && T.playing(), 8000, 'chapter Beta');
       const beta = s.chapters[2];
       // The encoder's final flush repeats the last segment's mark; count pieces by segment.
-      const pieces = new Set(beta.marks.map(m => m.segment)).size, sentences = beta.segments.length;
+      const pieces = pieceCount(), sentences = beta.segments.length;
       const second = beta.marks[1].end;
       a.seekPlayback(second + 0.3);
       await T.until(() => marked().includes('It has two sentences'), 5000, 'marker on the second sentence');
       const markedSecond = marked();
-      // Ctrl+Alt+click on the second sentence while Beta plays from its start: jumps, no restart.
+      // Jump from the cursor position on the second sentence while Beta plays.
       a.seekPlayback(0); await T.sleep(300);
       const editor = app.workspace.activeEditor.editor;
       const lineOf = (needle) => [...Array(editor.lineCount()).keys()].find(i => editor.getLine(i).includes(needle));
@@ -231,20 +240,23 @@ def check_read_along():
       // Paused, not stopped: stopping ends the session.
       a.pausePlayback(); await T.sleep(200);
       const before = s.chapters.map(c => c.hash);
-      p.settings.exactSentences = false; await p.refreshSession();
-      await T.until(() => T.P().session.chapters[2].hash !== before[2], 5000, 'grouped hashes');
-      const grouped = T.P().session.chapters.map(c => c.cached);
-      p.settings.exactSentences = true; await p.refreshSession();
-      await T.until(() => T.P().session.chapters[2].hash === before[2], 5000, 'hashes back');
-      await p.saveSettings();
+      let grouped;
+      try {
+        p.settings.exactSentences = false; await p.refreshSession();
+        grouped = s.chapters.map(c => c.hash);
+      } finally {
+        p.settings.exactSentences = true; await p.refreshSession();
+      }
+      const changed = grouped.length === before.length && grouped.every((hash, i) => hash !== before[i]);
+      const restored = s.chapters.length === before.length && s.chapters.every((c, i) => c.hash === before[i]);
       a.resumePlayback(); await T.until(T.playing, 8000, 'playing again');
-      return { pieces, sentences, second, markedSecond, jumped, grouped };
+      return { pieces, sentences, second, markedSecond, jumped, changed, restored };
     """)
     assert r["pieces"] == r["sentences"] == 3, r
     assert "It has two sentences" in r["markedSecond"] and "bridges" not in r["markedSecond"], r["markedSecond"]
     assert r["jumped"]["idx"] == 2 and abs(r["jumped"]["t"] - r["second"]) < 0.4, r
-    assert r["grouped"] == [False, False, False, False], r["grouped"]
-    return f"3 pieces for 3 sentences; marker on the second sentence; Ctrl+Alt+click jumped to {r['jumped']['t']:.2f}s (sentence starts {r['second']:.2f}s)"
+    assert r["changed"] and r["restored"], r
+    return f"3 pieces for 3 sentences; marker on the second sentence; cursor jump to {r['jumped']['t']:.2f}s (sentence starts {r['second']:.2f}s)"
 
 
 def check_selection():

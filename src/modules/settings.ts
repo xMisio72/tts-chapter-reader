@@ -190,6 +190,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
         heading: 'Chapters',
         items: [
           { name: 'Read headings aloud', desc: 'Say each heading before its text, like a chapter title in an audiobook.', control: { type: 'toggle', key: 'readHeadings' } },
+          { name: 'Skip stacked headings', desc: 'A heading with no text under it is said at the start of the next chapter. Turn this on to leave it out when a smaller heading follows directly (a "#" heading right above a "##" heading).', control: { type: 'toggle', key: 'skipStackedHeadings' } },
           {
             name: 'Record ahead',
             desc: 'What is recorded in the background while you listen, so the next chapters start without a wait. Automatic records the whole note with a free voice, and only the next chapter with a voice that is billed.',
@@ -292,7 +293,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
       else this.plugin.uiManager.removeStatusBarButton();
     }
     if (key === 'followReading' && !value) this.plugin.readingMarker.clear();
-    if (key === 'pauseAtChapterStart' || key === 'exactSentences') await this.plugin.refreshSession();
+    if (key === 'pauseAtChapterStart' || key === 'exactSentences' || key === 'skipStackedHeadings') await this.plugin.refreshSession();
     // The engine and the translation mode decide which blocks are shown.
     if (key === 'engine' || key === 'translation.mode' || key === 'symbolReplacement.language') this.declarativeUpdate();
   }
@@ -816,6 +817,17 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
         toggle.setValue(this.settings.readHeadings).onChange(async (value) => {
           this.settings.readHeadings = value;
           await this.save();
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName('Skip stacked headings')
+      .setDesc('A heading with no text under it is said at the start of the next chapter. Turn this on to leave it out when a smaller heading follows directly (a "#" heading right above a "##" heading).')
+      .addToggle((toggle) =>
+        toggle.setValue(this.settings.skipStackedHeadings).onChange(async (value) => {
+          this.settings.skipStackedHeadings = value;
+          await this.save();
+          await this.plugin.refreshSession();
         }),
       );
 

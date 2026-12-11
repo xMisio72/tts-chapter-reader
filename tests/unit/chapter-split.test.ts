@@ -58,10 +58,33 @@ test('with headings off, only the body is read and an image-only section is empt
   assert.equal(chapters[1].hasTitle, false);
 });
 
-test('a heading with nothing under it still says its title', () => {
-  const chapters = split('# Part one\n\n## Detail\n\nText.\n');
-  assert.equal(chapters[0].text, 'Part one.');
-  assert.equal(chapters[0].empty, false);
+const stacked = '# Part one\n\n## Section\n\n### Detail\n\nText.\n\n## Same level\n\n## Last\n\nEnd.\n\n## Trailing\n';
+
+test('a heading with nothing under it is said at the start of the next chapter, not listed', () => {
+  const chapters = split(stacked);
+  assert.deepEqual(chapters.map((c) => c.title), ['Detail', 'Last', 'Trailing']);
+  assert.equal(chapters[0].text, 'Part one.\n\nSection.\n\nDetail.\n\nText.');
+  // The chapter starts at the first heading it says, and every heading points at its own line.
+  assert.equal(chapters[0].line, 0);
+  assert.deepEqual(chapters[0].paragraphLines, [[0, 0], [2, 2], [4, 4], [6, 6]]);
+  assert.equal(chapters[1].text, 'Same level.\n\nLast.\n\nEnd.');
+  // A heading at the very end has no chapter to join: it stays a short chapter of its own.
+  assert.equal(chapters[2].text, 'Trailing.');
+});
+
+test('"Skip stacked headings" leaves out a heading only when a smaller one follows it', () => {
+  const chapters = splitIntoChapters(stacked, { noteTitle: 'n', readHeadings: true, skipStackedHeadings: true, clean });
+  assert.deepEqual(chapters.map((c) => c.title), ['Detail', 'Last', 'Trailing']);
+  assert.equal(chapters[0].text, 'Detail.\n\nText.');
+  assert.equal(chapters[0].line, 4);
+  // A heading without text before an equal or bigger one is still said.
+  assert.equal(chapters[1].text, 'Same level.\n\nLast.\n\nEnd.');
+});
+
+test('an image-only part stays a chapter of its own', () => {
+  const chapters = split('## Pictures\n\n![[photo.png]]\n\n## Words\n\nHello.\n');
+  assert.deepEqual(chapters.map((c) => c.title), ['Pictures', 'Words']);
+  assert.equal(chapters[1].text, 'Words.\n\nHello.');
 });
 
 test('each spoken paragraph points back at its note lines', () => {

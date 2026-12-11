@@ -24,7 +24,7 @@ Reading starts by itself once the voice is ready.
 
 ## What it does
 
-- **Chapters from headings.** The player lists every heading of the note. Click one to jump there. The chapter bar shows where you are ("3/51 · Detail 1") with ‹ › to the previous and next chapter that plays (hidden chapters and, with favorites only on, non-favorites are skipped). Notes with more than 12 chapters start with the list folded and get a filter box; deeper headings are indented.
+- **Chapters from headings.** The player lists every heading of the note. Click one to jump there. The chapter bar shows where you are ("3/51 · Detail 1") with ‹ › to the previous and next chapter that plays (hidden chapters and, with favorites only on, non-favorites are skipped). Notes with more than 12 chapters start with the list folded and get a filter box; deeper headings are indented. A heading with no text of its own ("# Part 1" right above "## Chapter 1") is said at the start of the next chapter; turn on **Skip stacked headings** to leave out the bigger one.
 - **Records once, plays instantly.** Each chapter is recorded the first time you listen and saved. Next time it starts at once.
 - **Only re-records what changed.** Edit a chapter and only that chapter gets a yellow dot and is recorded again. The others keep their audio and show a green dot.
 - **Starts fast.** Playback begins after the first sentence while the rest of the chapter is still being recorded. Later chapters are recorded in the background.

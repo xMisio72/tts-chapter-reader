@@ -36,6 +36,8 @@ export interface SplitOptions {
   noteTitle: string;
   /** Say each heading before its text. */
   readHeadings: boolean;
+  /** A heading with no text, followed directly by a smaller one, is not said. */
+  skipStackedHeadings?: boolean;
   /** Markdown to spoken text. */
   clean: (markdown: string) => string;
 }
@@ -155,51 +157,63 @@ export function splitIntoChapters(markdown: string, options: SplitOptions): Chap
   });
 
   const hasHeadings = raws.length > 1;
-  const chapters = raws
-    .map((raw, r) => {
-      const body = options.clean(raw.body.join('\n')).trim();
-      // The body's first note line: right after the heading (or the frontmatter).
-      const bodyLine = raw.level === 0 ? skippedLines : raw.line + 1;
-      const next = raws[r + 1];
-      const endLine = next ? next.line - 1 : skippedLines + lines.length - 1;
-      const bodyMap = (spoken: string, titleLine: number | null) => {
-        const n = paragraphsOf(spoken).length - (titleLine === null ? 0 : 1);
-        const mapped = mapParagraphs(raw.body, bodyLine, options.clean, n);
-        if (!mapped) return null;
-        return titleLine === null ? mapped : [[titleLine, titleLine] as [number, number], ...mapped];
-      };
-      if (raw.level === 0) {
-        // Text before the first heading. Its title is the note itself, which
-        // is only announced when the note goes on to have real chapters.
-        const say = hasHeadings && options.readHeadings && body.length > 0;
-        const text = say ? `${spokenTitle(options.noteTitle)}\n\n${body}` : body;
-        return {
-          title: options.noteTitle,
-          level: 0,
-          line: 0,
-          endLine,
-          hasTitle: say,
-          text,
-          empty: body.length === 0,
-          paragraphLines: bodyMap(text, say ? bodyLine : null),
-        };
-      }
-      const title = options.clean(raw.title).replace(/\s+/g, ' ').trim() || raw.title.trim();
-      const say = options.readHeadings && title.length > 0;
-      const text = say ? (body ? `${spokenTitle(title)}\n\n${body}` : spokenTitle(title)) : body;
-      return {
-        title,
-        level: raw.level,
-        line: raw.line,
+  const chapters: Omit<ChapterText, 'key'>[] = [];
+  // Headings without text of their own ("# Part" right above "## Chapter") are
+  // not chapters: the next chapter says them first (2026-12-11).
+  let carried: { title: string; line: number }[] = [];
+  raws.forEach((raw, r) => {
+    const body = options.clean(raw.body.join('\n')).trim();
+    // The body's first note line: right after the heading (or the frontmatter).
+    const bodyLine = raw.level === 0 ? skippedLines : raw.line + 1;
+    const next = raws[r + 1];
+    const endLine = next ? next.line - 1 : skippedLines + lines.length - 1;
+    const bodyMap = (spoken: string, titleLines: number[]) => {
+      const n = paragraphsOf(spoken).length - titleLines.length;
+      const mapped = mapParagraphs(raw.body, bodyLine, options.clean, n);
+      if (!mapped) return null;
+      return [...titleLines.map((l) => [l, l] as [number, number]), ...mapped];
+    };
+    if (raw.level === 0) {
+      // Text before the first heading. Its title is the note itself, which
+      // is only announced when the note goes on to have real chapters.
+      const say = hasHeadings && options.readHeadings && body.length > 0;
+      const text = say ? `${spokenTitle(options.noteTitle)}\n\n${body}` : body;
+      // The opening text only counts as a chapter when it says something.
+      if (body.length === 0 && hasHeadings) return;
+      chapters.push({
+        title: options.noteTitle,
+        level: 0,
+        line: 0,
         endLine,
         hasTitle: say,
         text,
-        empty: text.length === 0,
-        paragraphLines: bodyMap(text, say ? raw.line : null),
-      };
-    })
-    // The opening text only counts as a chapter when it says something.
-    .filter((c, i) => !(i === 0 && c.empty && hasHeadings));
+        empty: body.length === 0,
+        paragraphLines: bodyMap(text, say ? [bodyLine] : []),
+      });
+      return;
+    }
+    const title = options.clean(raw.title).replace(/\s+/g, ' ').trim() || raw.title.trim();
+    const say = options.readHeadings && title.length > 0;
+    // Nothing at all under it (an image-only part is still a chapter of its own, as on the chapter server).
+    if (next && raw.body.every((l) => l.trim().length === 0)) {
+      // With "Skip stacked headings", a bigger heading right above a smaller one is not said.
+      if (say && !(options.skipStackedHeadings && next.level > raw.level)) carried.push({ title, line: raw.line });
+      return;
+    }
+    const heads = [...carried, ...(say ? [{ title, line: raw.line }] : [])];
+    carried = [];
+    const text = [...heads.map((h) => spokenTitle(h.title)), body].filter((p) => p.length > 0).join('\n\n');
+    chapters.push({
+      title,
+      level: raw.level,
+      line: heads.length > 0 ? heads[0].line : raw.line,
+      endLine,
+      hasTitle: heads.length > 0,
+      text,
+      empty: text.length === 0,
+      paragraphLines: bodyMap(text, heads.map((h) => h.line)),
+    });
+  });
 
   const keys = assignKeys(chapters.map((c) => c.title));
   return chapters.map((c, i) => ({ ...c, key: keys[i] }));

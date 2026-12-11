@@ -226,6 +226,7 @@ export class LocalChapterSession implements ChapterSession {
     const parts = splitIntoChapters(markdown, {
       noteTitle: this.source.title,
       readHeadings: settings.readHeadings,
+      skipStackedHeadings: settings.skipStackedHeadings,
       clean: this.deps.clean,
     });
     const flags = this.source.notePath ? settings.chapterFlags[this.source.notePath] ?? {} : {};
@@ -374,7 +375,10 @@ export class LocalChapterSession implements ChapterSession {
   }
 
   private locateNow(line: number, markdown?: string, ch?: number): { index: number; time: number | null } | null {
-    const c = this.chapters.find((chapter) => line >= chapter.line && line <= chapter.endLine && !chapter.empty);
+    // A line no read chapter covers (a left-out stacked heading, an empty part): the next chapter that is read.
+    const c =
+      this.chapters.find((chapter) => line >= chapter.line && line <= chapter.endLine && !chapter.empty) ??
+      this.chapters.find((chapter) => chapter.line > line && !chapter.empty);
     if (!c) return null;
     if (!c.marks?.length || !c.paragraphLines) return { index: c.i, time: null };
     const paragraph = c.paragraphLines.findIndex(([from, to]) => line >= from && line <= to);

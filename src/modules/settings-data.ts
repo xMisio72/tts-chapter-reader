@@ -98,6 +98,8 @@ export interface PluginSettings {
 
   // --- Chapters
   readHeadings: boolean;
+  /** A heading with no text, followed directly by a smaller one, is not said with the next chapter. */
+  skipStackedHeadings: boolean;
   recordAhead: RecordAhead;
   /** Upper limit for saved recordings, in megabytes. */
   cacheLimitMb: number;
@@ -179,6 +181,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   },
 
   readHeadings: true,
+  skipStackedHeadings: false,
   recordAhead: 'auto',
   cacheLimitMb: 1000,
   chapterFlags: {},

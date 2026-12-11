@@ -41,6 +41,8 @@ interface NoteSection {
 /** The note as the editor shows it, cut into the server's chapters; paragraphs are filled in as they are needed. */
 interface ParsedNote {
   markdown: string;
+  /** "Skip stacked headings" when it was cut. */
+  skip: boolean;
   lines: string[];
   sections: NoteSection[];
   paragraphs: Map<NoteSection, [number, number][]>;
@@ -148,7 +150,7 @@ export class RemoteChapterSession implements ChapterSession {
    */
   async locate(line: number, markdown = '', ch?: number): Promise<{ index: number; time: number } | null> {
     const note = this.parseNote(markdown);
-    // The cursor's chapter, or the next kept one when its heading had no text.
+    // The cursor's chapter, or the next one when the cursor is on a line no chapter reads.
     let at = note.sections.findIndex((k) => line <= k.lastLine && line >= k.firstLine);
     if (at < 0) at = note.sections.findIndex((k) => k.firstLine > line);
     if (at < 0) return null;
@@ -174,10 +176,14 @@ export class RemoteChapterSession implements ChapterSession {
    * The note's lines and its chapters as the server cuts them. Mirrors
    * _strip_frontmatter() + _split_tts_sections() in vault_api.py: a chapter per
    * H1-H3 heading outside code fences, text before the first heading is
-   * "Intro", a heading without body text is dropped.
+   * "Intro" (dropped when empty). A heading without body text is spoken at the
+   * start of the next chapter (since 2026-12-11), so that chapter's lines start
+   * at it; with "Skip stacked headings" a heading followed directly by a
+   * smaller one is left out. A heading with nothing after it is dropped.
    */
   private parseNote(markdown: string): ParsedNote {
-    if (this.noteCache?.markdown === markdown) return this.noteCache;
+    const skip = this.getSettings().skipStackedHeadings === true;
+    if (this.noteCache?.markdown === markdown && this.noteCache.skip === skip) return this.noteCache;
     const lines = markdown.split('\n').map((l) => l.replace(/\r$/, ''));
     let from = 0;
     if (lines[0] === '---') {
@@ -186,11 +192,20 @@ export class RemoteChapterSession implements ChapterSession {
     }
     const kept: NoteSection[] = [];
     let title = 'Intro';
+    let level = 0;
     let firstLine = from;
     let hasBody = false;
+    let isHeading = false;
     let inFence = false;
-    const flush = (lastLine: number) => {
-      if (hasBody) kept.push({ title, firstLine, lastLine });
+    // First line of the headings without text that the next chapter speaks first.
+    let carriedFrom: number | null = null;
+    const flush = (lastLine: number, nextLevel = 0) => {
+      if (hasBody) {
+        kept.push({ title, firstLine: carriedFrom ?? firstLine, lastLine });
+        carriedFrom = null;
+      } else if (isHeading && title && nextLevel > 0 && !(skip && nextLevel > level)) {
+        carriedFrom ??= firstLine;
+      }
     };
     for (let i = from; i < lines.length; i++) {
       const l = lines[i];
@@ -201,16 +216,18 @@ export class RemoteChapterSession implements ChapterSession {
       }
       const m = inFence ? null : /^(#{1,3})\s+(.+)$/.exec(l);
       if (m) {
-        flush(i - 1);
+        flush(i - 1, m[1].length);
         title = m[2].replace(/[*_`[\]]/g, '').trim();
+        level = m[1].length;
         firstLine = i;
         hasBody = false;
+        isHeading = true;
       } else if (l.trim()) {
         hasBody = true;
       }
     }
     flush(lines.length - 1);
-    this.noteCache = { markdown, lines, sections: kept, paragraphs: new Map() };
+    this.noteCache = { markdown, skip, lines, sections: kept, paragraphs: new Map() };
     return this.noteCache;
   }
 
@@ -255,7 +272,7 @@ export class RemoteChapterSession implements ChapterSession {
   private async fetchReadAlong(i: number, key: string, title: string): Promise<ReadAlongData | null> {
     const gen = this.readAlongGen;
     try {
-      const res = await requestUrl({ url: `${this.api}/priming-audio-text?path=${encodeURIComponent(this.vaultPath)}&section=${i}`, method: 'GET' });
+      const res = await requestUrl({ url: `${this.api}/priming-audio-text?${this.query}&section=${i}`, method: 'GET' });
       const body = res.json as { text?: unknown; translated?: unknown; title?: unknown };
       // The note changed on disk and section i is another chapter now: no read-along rather than a wrong one.
       if (typeof body?.text !== 'string' || body.title !== title) throw new Error('chapter moved');
@@ -275,7 +292,7 @@ export class RemoteChapterSession implements ChapterSession {
   private async fetchTimings(i: number, data: ReadAlongData): Promise<boolean> {
     try {
       const res = await requestUrl({
-        url: `${this.api}/priming-audio-timings?path=${encodeURIComponent(this.vaultPath)}&section=${i}`,
+        url: `${this.api}/priming-audio-timings?${this.query}&section=${i}`,
         method: 'GET',
         throw: false,
       });
@@ -320,6 +337,11 @@ export class RemoteChapterSession implements ChapterSession {
     private getMarkdown: () => string | null = () => null,
   ) {}
 
+  /** The note and its cut: "Skip stacked headings" changes which headings the server speaks. */
+  private get query(): string {
+    return `path=${encodeURIComponent(this.vaultPath)}${this.getSettings().skipStackedHeadings ? '&skip_stacked=1' : ''}`;
+  }
+
   private get api(): string {
     return this.getSettings().externalChapters.vaultApiUrl.replace(/\/+$/, '');
   }
@@ -330,7 +352,7 @@ export class RemoteChapterSession implements ChapterSession {
 
   private async fetchMeta(): Promise<MetaSection[]> {
     const meta = await requestUrl({
-      url: `${this.api}/priming-audio-meta?path=${encodeURIComponent(this.vaultPath)}`,
+      url: `${this.api}/priming-audio-meta?${this.query}`,
       method: 'GET',
     });
     return (meta.json as { sections?: MetaSection[] })?.sections || [];
@@ -377,18 +399,27 @@ export class RemoteChapterSession implements ChapterSession {
     return true;
   }
 
-  /** Re-fetch section meta only (durations/cached state after generation);
-   *  keeps local pin/hide/recording state. */
+  /** Re-fetch section meta only (durations/cached state after generation, a
+   *  chapter's recording after a setting change); keeps pin/hide/recording state. */
   async refresh(): Promise<void> {
     try {
+      let changed = false;
       for (const s of await this.fetchMeta()) {
         const c = this.chapters[s.i];
-        if (c && c.secHash === s.sec_hash) {
-          c.cached = s.cached;
-          c.duration = s.duration;
+        if (!c || c.title !== s.title) continue;
+        // Another text for the same chapter ("Skip stacked headings" switched): another recording.
+        if (c.secHash !== s.sec_hash) {
+          this.readAlong.delete(c.secHash);
+          this.readAlongLoads.delete(c.secHash);
+          c.secHash = s.sec_hash;
+          changed = true;
         }
+        c.cached = s.cached;
+        c.duration = s.duration;
       }
       this.onChange();
+      // Record the changed chapters in the background, as at the start.
+      if (changed) void this.recordStale();
     } catch { /* next full load picks it up */ }
   }
 
@@ -404,11 +435,13 @@ export class RemoteChapterSession implements ChapterSession {
       const hit = this.audioCache.get(c.secHash);
       if (hit) return hit;
     }
+    const key = c.secHash;
     const res = await requestUrl({
-      url: `${this.api}/priming-audio?path=${encodeURIComponent(this.vaultPath)}&section=${i}${force ? '&force=1' : ''}`,
+      url: `${this.api}/priming-audio?${this.query}&section=${i}${force ? '&force=1' : ''}`,
       method: 'GET',
     });
-    this.audioCache.set(c.secHash, res.arrayBuffer);
+    // The chapter's text changed meanwhile (setting switched): do not file this audio under the new version.
+    if (c.secHash === key) this.audioCache.set(key, res.arrayBuffer);
     if (!c.cached || force) void this.refresh();
     return res.arrayBuffer;
   }
@@ -444,18 +477,25 @@ export class RemoteChapterSession implements ChapterSession {
 
   /** Background pass: pre-record every stale/unrecorded chapter, one at a
    *  time (the server locks per section anyway). */
+  private staleRunning = false;
+
   private async recordStale(): Promise<void> {
-    if (this.getSettings().recordAhead === 'off') return;
-    for (const c of this.chapters) {
-      if (this.cancelled) return;
-      if (c.empty || c.cached || c.recording) continue;
-      c.recording = true;
-      this.onChange();
-      try {
-        await this.fetchAudio(c.i);
-      } catch { /* generation failure is visible as still-unrecorded */ }
-      c.recording = false;
-      this.onChange();
+    if (this.getSettings().recordAhead === 'off' || this.staleRunning) return;
+    this.staleRunning = true;
+    try {
+      for (const c of this.chapters) {
+        if (this.cancelled) return;
+        if (c.empty || c.cached || c.recording) continue;
+        c.recording = true;
+        this.onChange();
+        try {
+          await this.fetchAudio(c.i);
+        } catch { /* generation failure is visible as still-unrecorded */ }
+        c.recording = false;
+        this.onChange();
+      }
+    } finally {
+      this.staleRunning = false;
     }
   }
 

@@ -33,11 +33,21 @@ test('maps note lines to the server chapters (vault_api _split_tts_sections)', a
   assert.equal(await at(3), 0);
   assert.equal(await at(4), 1);
   assert.equal(await at(5), 1);
-  // A heading without text is dropped by the server: its line starts the next chapter.
+  // A heading without text is said at the start of the next chapter, so its line belongs to that chapter.
   assert.equal(await at(6), 2);
   assert.equal(await at(9), 2);
   assert.equal(await at(12), 2);
   assert.equal((await s.locate(5, note))?.time, 0);
+});
+
+test('the chapter that says a heading without text starts at it, unless "Skip stacked headings" leaves it out', () => {
+  type Cut = { sections: { title: string; firstLine: number }[] };
+  const cut = (skip: boolean) => {
+    const s = new RemoteChapterSession(() => ({ skipStackedHeadings: skip }) as PluginSettings, 'note.md', {} as AudioPlaybackManager, () => {});
+    return (s as unknown as { parseNote(md: string): Cut }).parseNote(note).sections.map((k) => [k.title, k.firstLine]);
+  };
+  assert.deepEqual(cut(false), [['Intro', 3], ['One', 4], ['Three', 6]]);
+  assert.deepEqual(cut(true), [['Intro', 3], ['One', 4], ['Three', 7]]);
 });
 
 test('falls back to the title when the server split differs', async () => {
