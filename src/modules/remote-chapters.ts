@@ -1,7 +1,9 @@
 import { Notice, requestUrl } from 'obsidian';
 import type { AudioPlaybackManager } from './audio-playback';
 import type { Chapter, ChapterSession } from './chapters';
+import { withLeadingSilence } from './mp3-lead';
 import type { PluginSettings } from './settings-data';
+import { CHAPTER_LEAD_MS } from './text-segments';
 import {
   noteParagraphs,
   spokenLayout,
@@ -100,11 +102,11 @@ export class RemoteChapterSession implements ChapterSession {
 
   /** The note paragraph being heard, once the chapter's spoken text has arrived and the note is open. */
   positionLines(i: number, time: number): [number, number] | null {
-    return this.spot(i, time)?.lines ?? null;
+    return this.spot(i, this.speechTime(i, time))?.lines ?? null;
   }
 
   positionSentence(i: number, time: number): Spoken {
-    return this.spot(i, time)?.spoken ?? null;
+    return this.spot(i, this.speechTime(i, time))?.spoken ?? null;
   }
 
   private lastSpot: { i: number; word: number; note: object; spot: MarkedSpot | null } | null = null;
@@ -167,7 +169,23 @@ export class RemoteChapterSession implements ChapterSession {
     const layout = this.layoutOf(c.secHash, data);
     const word = wordForSpot(layout, data.translated, note.lines, this.paragraphsOf(note, section), line, ch);
     const time = word === null ? null : timeOfWord(data, layout, word, c.duration);
-    return { index, time: time === null ? 0 : Math.max(0, time - 0.05) };
+    return { index, time: time === null ? 0 : Math.max(0, time - 0.05 + this.leadOf(index)) };
+  }
+
+  /**
+   * Silence the plugin put in front of chapter i's recording ("Pause at the
+   * start of each chapter"; the server's recordings do not carry it): known
+   * once the chapter was opened, the setting's length until then.
+   */
+  private leads = new Map<number, number>();
+
+  private leadOf(i: number): number {
+    return this.leads.get(i) ?? (this.getSettings().pauseAtChapterStart ? CHAPTER_LEAD_MS / 1000 : 0);
+  }
+
+  /** Playback time to the time in the server's recording, which the word timings count from. */
+  private speechTime(i: number, time: number): number {
+    return Math.max(0, time - this.leadOf(i));
   }
 
   private noteCache: ParsedNote | null = null;
@@ -457,10 +475,13 @@ export class RemoteChapterSession implements ChapterSession {
         },
         isPlayable: (i) => this.isPlayable(i),
         open: async (i) => {
-          const data = await this.fetchAudio(i);
+          const recording = await this.fetchAudio(i);
+          // The server's recordings start almost right away: the chapter-start pause is put in front here.
+          const lead = this.getSettings().pauseAtChapterStart ? withLeadingSilence(recording, CHAPTER_LEAD_MS) : { data: recording, seconds: 0 };
+          this.leads.set(i, lead.seconds);
           // After the audio, so the text comes from the translation the recording already made.
           void this.loadReadAlong(i);
-          return { kind: 'audio', data };
+          return { kind: 'audio', data: lead.data };
         },
         onIndexChange: (i) => { this.currentIndex = i; this.onChange(); },
       },

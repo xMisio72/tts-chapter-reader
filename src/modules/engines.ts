@@ -1,6 +1,9 @@
 import { App, requestUrl } from 'obsidian';
 import type { TextSegment } from '../shared/protocol';
 import { ensureVoiceFile, isBuiltinVoice, isBuiltinVoiceInstalled, DEFAULT_BUILTIN_VOICE } from './builtin-voice';
+import { base64ToArrayBuffer, describeFailure, EngineError, readSecret } from './engine-tools';
+import { readWordForWord, REALTIME_MAX_CHARS, REALTIME_SAMPLE_RATE, RealtimeVoice } from './openai-realtime';
+import { openAiAddress } from './settings-data';
 import type { EngineId, PluginSettings } from './settings-data';
 import { groupSegments } from './text-segments';
 import { CancelToken, Device, JobCancelled, Mp3Sink, TtsWorkerClient } from './tts-worker-client';
@@ -19,7 +22,7 @@ export interface Engine {
   record(segments: TextSegment[], sink: Mp3Sink, cancel: CancelToken): Promise<number>;
 }
 
-export class EngineError extends Error {}
+export { EngineError };
 
 function check(cancel: CancelToken): void {
   if (cancel.cancelled) throw new JobCancelled();
@@ -151,37 +154,14 @@ function decodePcm16(data: ArrayBuffer, sampleRate: number): Pcm {
   return { samples: new Int16Array(data.slice(0, even)), sampleRate };
 }
 
-function base64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes.buffer;
+/** What speaks the pieces of one recording. */
+interface Speech {
+  speak(text: string): Promise<Pcm>;
+  /** Called once, however the recording ended. */
+  end(): void;
 }
 
-/** Pull a readable reason out of an API error response. */
-function describeFailure(status: number, body: string): string {
-  let detail = '';
-  try {
-    const json = JSON.parse(body) as { error?: { message?: string } | string; detail?: unknown; message?: string };
-    if (typeof json.error === 'string') detail = json.error;
-    else if (json.error?.message) detail = json.error.message;
-    else if (typeof json.detail === 'string') detail = json.detail;
-    else if (json.message) detail = json.message;
-  } catch {
-    detail = body.slice(0, 200);
-  }
-  const hint =
-    status === 401 || status === 403
-      ? ' Check the API key.'
-      : status === 404
-        ? ' Check the server address and the model name.'
-        : status === 429
-          ? ' The rate limit or quota is used up.'
-          : '';
-  return `The voice server answered ${status}${detail ? `: ${detail}` : ''}.${hint}`;
-}
-
-abstract class HttpEngine implements Engine {
+abstract class NetworkEngine implements Engine {
   abstract id: EngineId;
   abstract metered: boolean;
   abstract fingerprint(): string;
@@ -190,16 +170,20 @@ abstract class HttpEngine implements Engine {
 
   constructor(protected worker: TtsWorkerClient) {}
 
-  protected abstract speak(text: string): Promise<Pcm>;
+  /** Get ready for one recording. An interrupted recording may still be winding down, so nothing is shared between two. */
+  protected abstract begin(cancel: CancelToken): Promise<Speech>;
 
   async record(segments: TextSegment[], sink: Mp3Sink, cancel: CancelToken): Promise<number> {
     const groups = groupSegments(segments, this.maxChars);
     let encoder: ReturnType<TtsWorkerClient['openEncoder']> | null = null;
+    let speech: Speech | null = null;
     let rate = 0;
     try {
       for (const group of groups) {
         check(cancel);
-        const pcm = await this.speak(group.text);
+        speech ??= await this.begin(cancel);
+        check(cancel);
+        const pcm = await speech.speak(group.text);
         check(cancel);
         if (!encoder) {
           rate = pcm.sampleRate;
@@ -213,22 +197,24 @@ abstract class HttpEngine implements Engine {
       // A request failed after encoding began: do not leave the encoder waiting forever.
       encoder?.abort();
       throw e;
+    } finally {
+      speech?.end();
     }
     if (!encoder) throw new EngineError('There was nothing to read.');
     return encoder.finish();
   }
 }
 
-function readSecret(app: App, name: string): string {
-  if (!name) return '';
-  try {
-    return app.secretStorage.getSecret(name) ?? '';
-  } catch {
-    return '';
+/** Engines that ask for each piece with a request of its own. */
+abstract class HttpEngine extends NetworkEngine {
+  protected abstract speak(text: string): Promise<Pcm>;
+
+  protected begin(): Promise<Speech> {
+    return Promise.resolve({ speak: (text) => this.speak(text), end: () => undefined });
   }
 }
 
-/** Any server that speaks OpenAI's /audio/speech API: OpenAI itself, Kokoro-FastAPI, and others. */
+/** The user's own voice server: anything with the /audio/speech API that OpenAI made common, for example Kokoro-FastAPI. */
 export class OpenAiCompatibleEngine extends HttpEngine {
   readonly id = 'openai' as const;
 
@@ -254,6 +240,7 @@ export class OpenAiCompatibleEngine extends HttpEngine {
     const s = this.getSettings().openai;
     const base = this.baseUrl();
     if (!base) throw new EngineError('Enter the server address in the plugin settings first.');
+    if (openAiAddress(base)) throw new EngineError('OpenAI\'s own voices are a separate choice now: pick "OpenAI" as the voice in the plugin settings.');
     const key = readSecret(this.app, s.keyName);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = `Bearer ${key}`;
@@ -272,6 +259,40 @@ export class OpenAiCompatibleEngine extends HttpEngine {
     }
     if (res.status < 200 || res.status >= 300) throw new EngineError(describeFailure(res.status, res.text));
     return decodeWav(res.arrayBuffer);
+  }
+}
+
+/** OpenAI's voices with the user's own API key (see openai-realtime.ts). */
+export class OpenAiVoiceEngine extends NetworkEngine {
+  readonly id = 'openaiRealtime' as const;
+  readonly metered = true;
+  protected maxChars = REALTIME_MAX_CHARS;
+
+  constructor(worker: TtsWorkerClient, private app: App, private getSettings: () => PluginSettings) {
+    super(worker);
+  }
+
+  fingerprint(): string {
+    const s = this.getSettings().openaiRealtime;
+    return `openaiRealtime:${s.model}:${s.voice}`;
+  }
+
+  /** Where the key is sent, or null when the address in the settings is not OpenAI's. */
+  private address(): string | null {
+    return openAiAddress(this.getSettings().openaiRealtime.baseUrl);
+  }
+
+  protected async begin(cancel: CancelToken): Promise<Speech> {
+    const s = this.getSettings().openaiRealtime;
+    const key = readSecret(this.app, s.keyName);
+    if (!key) throw new EngineError('Add your OpenAI API key in the plugin settings first.');
+    const api = this.address();
+    if (!api) throw new EngineError('The OpenAI address in the plugin settings is not one of OpenAI\'s. For any other server choose "Own server" as the voice.');
+    const voice = await RealtimeVoice.open({ api, key, model: s.model, voice: s.voice });
+    return {
+      speak: async (text) => ({ samples: await readWordForWord(voice, text, cancel), sampleRate: REALTIME_SAMPLE_RATE }),
+      end: () => voice.close(),
+    };
   }
 }
 

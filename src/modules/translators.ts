@@ -1,7 +1,8 @@
 import { App, requestUrl } from 'obsidian';
 import { idbClear, idbGet, idbPut, STORE_TRANSLATIONS } from '../shared/idb';
 import { contentHash } from './audio-cache';
-import { EngineError } from './engines';
+import { EngineError, readSecret } from './engine-tools';
+import { openAiAddress } from './settings-data';
 import type { PluginSettings } from './settings-data';
 import { isModelInstalled, modelForLanguage } from './translation-store';
 import { isRuntimeInstalled } from './builtin-voice';
@@ -87,15 +88,6 @@ export class LocalTranslator implements Translator {
 const PROMPT =
   'Translate the text below into English. Keep every paragraph break exactly as it is (one blank line between paragraphs), keep headings as they are, and output only the translation.';
 
-function readSecret(app: App, name: string): string {
-  if (!name) return '';
-  try {
-    return app.secretStorage.getSecret(name) ?? '';
-  } catch {
-    return '';
-  }
-}
-
 /** Put the answer back into the paragraph shape it was sent in. */
 function toParagraphs(answer: string, expected: number): string[] {
   const out = paragraphsOf(answer);
@@ -162,7 +154,8 @@ export class OpenAiTranslator implements Translator {
   constructor(private app: App, private getSettings: () => PluginSettings) {}
 
   private baseUrl(): string {
-    return this.getSettings().translation.openai.baseUrl.trim().replace(/\/+$/, '');
+    const url = this.getSettings().translation.openai.baseUrl;
+    return openAiAddress(url) ?? url.trim().replace(/\/+$/, '');
   }
 
   /** A server on this computer or network is free; an internet API is billed. */
@@ -182,7 +175,9 @@ export class OpenAiTranslator implements Translator {
     const s = this.getSettings();
     const base = this.baseUrl();
     if (!base) throw new EngineError('Enter the translation server address in the plugin settings first.');
-    const key = readSecret(this.app, s.translation.openai.keyName || s.openai.keyName);
+    // Without a key of its own it uses the key of the voice that talks to the same service.
+    const voiceKey = openAiAddress(base) ? s.openaiRealtime.keyName : s.openai.keyName;
+    const key = readSecret(this.app, s.translation.openai.keyName || voiceKey);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = `Bearer ${key}`;
     if (cancel.cancelled) throw new JobCancelled();

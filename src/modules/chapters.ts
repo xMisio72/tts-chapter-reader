@@ -605,8 +605,8 @@ export class LocalChapterSession implements ChapterSession {
     if (!engine) return { kind: 'speech', text: chapter.text, hasTitle: chapter.hasTitle };
 
     const saved = await this.deps.cache.get(chapter.hash);
-    // Stopped while the lookup ran: no new recording for a note nobody listens to.
-    if (this.destroyed) throw new JobCancelled();
+    // Stopped or skipped on while the lookup ran: no new recording for a chapter nobody listens to.
+    if (this.destroyed || this.currentIndex !== i) throw new JobCancelled();
     if (saved) return { kind: 'audio', data: saved };
     chapter.cached = false;
     const recording = this.request(chapter, engine, 'now');
@@ -656,8 +656,26 @@ export class LocalChapterSession implements ChapterSession {
     return engine.metered || (translator?.metered ?? false) ? 'next' : 'all';
   }
 
+  /** The chapters worth recording now besides the one that plays, in listening order. */
+  private wantedAhead(mode: ReturnType<LocalChapterSession['recordAheadMode']>): LocalChapter[] {
+    const after = this.chapters.slice(this.currentIndex + 1).filter((c) => this.isPlayable(c.i));
+    if (mode === 'all') return [...after, ...this.chapters.slice(0, this.currentIndex).filter((c) => this.isPlayable(c.i))];
+    return mode === 'next' ? after.slice(0, 1) : [];
+  }
+
+  /** The listener skipped on: what the old place needed would be recorded, and maybe billed, for nobody. */
+  private dropObsolete(): void {
+    const engine = this.deps.getEngine();
+    if (!engine || this.destroyed) return;
+    const mode = this.recordAheadMode(engine);
+    if (mode === 'all') return;
+    const current = this.chapters[this.currentIndex];
+    this.deps.recorder.dropObsolete(this, [...(current ? [current] : []), ...this.wantedAhead(mode)].map((c) => c.hash));
+  }
+
   /** Record later chapters in the background so they start without a wait. */
   private recordAhead(): void {
+    this.dropObsolete();
     if (this.aheadRunning) {
       // The chapter list changed under a running pass: go over it once more after.
       this.aheadAgain = true;
@@ -684,23 +702,17 @@ export class LocalChapterSession implements ChapterSession {
   private async recordAheadNow(): Promise<void> {
     const engine = this.deps.getEngine();
     if (!engine || this.destroyed || this.aheadBroken) return;
-    const mode = this.recordAheadMode(engine);
-    if (mode === 'off') return;
-
-    const after = this.chapters.slice(this.currentIndex + 1);
-    const before = mode === 'all' ? this.chapters.slice(0, this.currentIndex) : [];
-    let queued = 0;
-    for (const chapter of [...after, ...before]) {
+    for (const chapter of this.wantedAhead(this.recordAheadMode(engine))) {
+      // Hidden while an earlier one was being translated.
       if (!this.isPlayable(chapter.i)) continue;
       // Translations run one after another in the worker; wait for each so
       // the chapters are recorded in listening order.
       if (chapter.needsTranslation && !(await this.prepare(chapter))) return;
-      if (this.destroyed || this.aheadBroken) return;
+      // Skipped on while that ran: the next pass looks at what is needed now.
+      if (this.destroyed || this.aheadBroken || this.aheadAgain) return;
       if (!chapter.cached && this.deps.recorder.stateOf(chapter.hash) === null) {
         this.request(chapter, engine, 'ahead');
       }
-      queued++;
-      if (mode === 'next' && queued >= 1) break;
     }
   }
 
@@ -729,18 +741,16 @@ export class LocalChapterSession implements ChapterSession {
     const engine = this.deps.getEngine();
     if (!chapter || chapter.empty || !engine || chapter.needsTranslation) return;
     if (this.deps.recorder.stateOf(chapter.hash) !== null) return;
-    void this.deps.cache.delete(chapter.hash).then(() => {
-      if (this.destroyed) return;
-      chapter.cached = false;
-      chapter.duration = null;
-      this.deps.onChange();
-      this.request(chapter, engine, 'soon').done.then(
-        () => {
-          if (this.deps.getSettings().showNotices) new Notice(`Recorded again: ${chapter.title}`);
-        },
-        () => undefined,
-      );
-    });
+    // The old recording stays until the new one is finished and takes its place.
+    this.request(chapter, engine, 'soon').done.then(
+      ({ saved }) => {
+        if (!saved) new Notice(`The new recording of "${chapter.title}" could not be saved, so the old one stays. Is the disk full?`, 10000);
+        else if (this.deps.getSettings().showNotices) new Notice(`Recorded again: ${chapter.title}`);
+      },
+      (e: unknown) => {
+        if (!(e instanceof JobCancelled)) new Notice(e instanceof Error ? e.message : String(e), 10000);
+      },
+    );
   }
 
   private toggle(i: number, flag: 'pinned' | 'hidden'): void {

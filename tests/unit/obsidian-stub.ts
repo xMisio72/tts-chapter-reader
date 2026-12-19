@@ -5,7 +5,14 @@ export function getLanguage(): string {
 export class Notice {
   constructor(public message: string) {}
 }
-export async function requestUrl(): Promise<never> {
-  throw new Error('requestUrl is not available in unit tests');
+type Request = (options: unknown) => Promise<{ status: number; text: string; json: unknown }>;
+let answer: Request | null = null;
+/** Let a test answer the plugin's web requests; null takes that away again. */
+export function setRequestUrl(fn: Request | null): void {
+  answer = fn;
+}
+export async function requestUrl(options: unknown): Promise<unknown> {
+  if (!answer) throw new Error('requestUrl is not available in unit tests');
+  return answer(options);
 }
 export class App {}

@@ -3,6 +3,9 @@ import type TtsChapterReaderPlugin from '../main';
 import type { EngineId } from '../modules/settings-data';
 import { currentSpeaker, favoritesFirst, isFavorite, setSpeaker, toggleFavorite, voiceOptions } from '../modules/voices';
 
+/** Voices whose samples cost money, and who sends the bill. */
+const BILLED_BY: Partial<Record<EngineId, string>> = { gemini: 'Google', openaiRealtime: 'OpenAI' };
+
 /**
  * All speakers of a voice in one list: play the same sample sentence with
  * each, star the ones worth keeping, pick one. Starred speakers come first
@@ -38,7 +41,7 @@ export class VoicePickerModal extends Modal {
     contentEl.createEl('p', {
       cls: 'tcr-muted',
       text: `Play the same sentence with each speaker, star the ones you like, then pick one. Starred speakers are listed first everywhere.${
-        this.engine === 'gemini' ? ' Google bills each sample like any other recording.' : ''
+        BILLED_BY[this.engine] ? ` ${BILLED_BY[this.engine]} bills each sample like any other recording.` : ''
       }`,
     });
 

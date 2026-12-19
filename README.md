@@ -53,28 +53,41 @@ Pick one under Settings → TTS Chapter Reader → Voice.
 |---|---|---|---|
 | **Natural voice** | The best sound for free, offline | One-time download (about 330 MB). Fastest with a graphics card, works without one | English (US and UK), 27 speakers |
 | **System voice** | Zero setup, any language your computer speaks | Nothing | Whatever your operating system has installed |
-| **Own server or OpenAI** | Your own voice server, or OpenAI's voices | A server address, and an API key if the server asks for one | Depends on the server |
+| **OpenAI** | OpenAI's voices, 10 speakers | Your own OpenAI API key | Many, read in the language of the note |
 | **Google Gemini** | Natural voices in over 100 languages | Your own Gemini API key | Over 100 |
+| **Own server** | A voice server you run yourself | A server address, and an API key if the server asks for one | Depends on the server |
 
 The system voice speaks directly, so it has no timeline, no seeking and no saved chapters. All other voices have the full feature set.
 
-**Finding your speaker.** For the natural voice, the system voice and Gemini, **Choose** next to the Speaker dropdown opens a list of all speakers of that voice. Play the same sentence with each one, star the ones you like, and pick one. Starred speakers are listed first in the dropdown and in the picker, so trying ten voices on the first day and settling on two takes a minute.
+**Finding your speaker.** For the natural voice, the system voice, OpenAI and Gemini, **Choose** next to the Speaker dropdown opens a list of all speakers of that voice. Play the same sentence with each one, star the ones you like, and pick one. Starred speakers are listed first in the dropdown and in the picker, so trying ten voices on the first day and settling on two takes a minute.
 
 ### Using your own voice server
 
 Any server with the OpenAI speech API (`POST /v1/audio/speech`) works. One that runs on your own computer is free to use. Example with [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI):
 
 1. Start the server: `docker run -p 8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu:latest` (with an NVIDIA graphics card: `docker run --gpus all -p 8880:8880 ghcr.io/remsky/kokoro-fastapi-gpu:latest`).
-2. In the plugin settings choose **Own server or OpenAI**, then **Quick setup → Kokoro-FastAPI on this computer**.
-3. Click **Play a sample**.
+2. In the plugin settings choose **Own server**. The address, model and speaker for Kokoro-FastAPI are already filled in; if you set up another server before, **Fill in** brings them back.
+3. Click **Try the voice**.
 
-For OpenAI itself choose **Quick setup → OpenAI** and add your API key.
+### Using OpenAI
+
+1. Create an API key on the [OpenAI platform](https://platform.openai.com/api-keys).
+2. In the plugin settings choose **OpenAI** and add the key.
+3. Pick a speaker and click **Try the voice**.
+
+OpenAI switches off its older speech models (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`) on January 6, 2027. Since version 1.4.0 the plugin uses their successor, `gpt-realtime-2.1-mini`. If you used OpenAI before, your key and speaker are carried over; the speakers Fable, Nova and Onyx no longer exist and become Ballad, Marin and Cedar.
+
+The new model is made for conversations, so the plugin checks every passage: the model hands over a transcript of what it said, and every word of it has to match your text. Only numbers, symbols and units may be written out ("five dollars" for "$5"). If the model answered, left something out or changed a word, the passage is recorded again. If it still does not match after three tries, you get a message instead of a wrong recording. The check goes by the model's own transcript; it cannot listen to the audio.
+
+In December 2026 an hour of audio cost about 1.50 US dollars. Passages that had to be recorded again are billed too.
+
+If your OpenAI project stores its data in a certain region, enter its address under **OpenAI address**, for example `https://eu.api.openai.com/v1`.
 
 ### Using Google Gemini
 
 1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey).
 2. In the plugin settings choose **Google Gemini** and add the key.
-3. Pick a speaker and click **Play a sample**.
+3. Pick a speaker and click **Try the voice**.
 
 ## Notes in other languages
 
@@ -83,7 +96,7 @@ The natural voice speaks English only. The first time you read a note in another
 - **Translate to English.** One download per language (about 110–140 MB: German, French, Spanish, Italian, Dutch, Russian, Polish, plus a many-languages model for the rest). Translation runs on your computer, offline. Each chapter is translated once and kept; the player marks translated chapters with **EN**.
 - **Read it as it is.** The voice reads the original with an English accent, and the plugin stops asking for that language.
 
-Under **Settings → Other languages** you can instead translate with **Google Gemini** (the key from the voice section is reused) or any **OpenAI-compatible chat API** (OpenAI, or a local model server), which translate better than the downloaded models. There you also choose which voices get translated text; voices that speak many languages (system voice, Gemini, your own server) read the original by default.
+Under **Settings → Other languages** you can instead translate with **Google Gemini** (the key from the voice section is reused) or any **OpenAI-compatible chat API** (OpenAI, or a local model server), which translate better than the downloaded models. There you also choose which voices get translated text; voices that speak many languages (system voice, OpenAI, Gemini, your own server) read the original by default.
 
 ## Privacy, network use and costs
 
@@ -91,9 +104,10 @@ Under **Settings → Other languages** you can instead translate with **Google G
 - **System voice:** the voice is the operating system's. Most are on the device; a few are fetched from the maker's service, and those are marked "online" in the speaker list, because your text goes to that service then.
 - **Translation on this computer:** the same applies as for the natural voice; the translation models (Helsinki-NLP Opus-MT, converted by Xenova) come from Hugging Face, pinned and checksummed, only when you click Download. **Translation with Gemini or an OpenAI-compatible API** sends the text of the chapters it prepares to that service, which bills your account. With a billed translator only the chapter you play and the next one are prepared ahead, like with a billed voice, so the next chapter may be translated even if you stop before it.
 - **Own chapter server (hidden option, off by default):** people who run the author's own server setup can switch it on in the settings file. Then note paths, chapter text and favorite marks go to the addresses they enter. Nobody else has this on.
-- **Own server or OpenAI:** the text you listen to is sent to the server address you entered. With OpenAI, OpenAI bills your account.
+- **OpenAI:** the text you listen to is sent to OpenAI. OpenAI bills your account.
+- **Own server:** the text you listen to is sent to the server address you entered.
 - **Google Gemini:** the text you listen to is sent to Google. Google bills your account according to your plan.
-- With a billed voice, only the chapter you play and the next one are recorded, so you do not pay for chapters you never hear. You can change this under **Record ahead**.
+- With a billed voice, only the chapter you play and the next one are recorded. The next one is recorded, and billed, while you still listen to the current one, also if you then stop or skip it. You can switch that off under **Record ahead**.
 - API keys are kept in Obsidian's secret storage, not in the plugin's settings file.
 - No telemetry, no analytics, no ads, no account with the plugin author.
 
@@ -125,7 +139,7 @@ All commands are in the command palette; none has a default hotkey, so you can a
 ## Good to know
 
 - **Desktop only** for now (Windows, macOS, Linux).
-- The natural voice speaks **English**. Notes in other languages can be translated (see above), or use the system voice, your own server or Google Gemini, which speak them directly.
+- The natural voice speaks **English**. Notes in other languages can be translated (see above), or use the system voice, OpenAI, Google Gemini or your own server, which speak them directly.
 - The first sentence after starting Obsidian takes a few seconds while the natural voice loads. After that, new text starts within a second or two on a graphics card. Without a graphics card it is slower; a fast processor still keeps up with playback at normal speed.
 - If the natural voice sounds wrong on your graphics card, set **Run on** to **Processor**.
 - Every chapter starts with 0.7 s of silence so its first words are easy to catch at high speeds. If you would rather not have it, turn off **Pause at the start of each chapter** under Player.

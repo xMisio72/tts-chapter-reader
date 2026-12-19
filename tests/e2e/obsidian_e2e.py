@@ -7,12 +7,15 @@ enabled and the natural voice downloaded).
     python tests/e2e/obsidian_e2e.py                # all checks, demo-vault
     python tests/e2e/obsidian_e2e.py cached speed   # only the named checks
 
-Audio plays through the speakers while this runs.
+Audio plays through the speakers while this runs; set TCR_MUTE=1 for a silent run.
 """
 
+import base64
+import hashlib
 import http.server
 import json
 import os
+import select
 import struct
 import subprocess
 import sys
@@ -84,10 +87,11 @@ def setup():
       p.settings.playerMini = false; p.settings.favoritesOnly = false; p.settings.pauseAtChapterStart = false;
       p.settings.queue = []; p.settings.positions = {};
       p.settings.followReading = true; p.settings.exactSentences = true;
+      p.settings.volume = %s;
       await p.saveSettings();
       await T.openNote(%s);
       return true;
-    """ % (json.dumps(NOTE_TEXT), json.dumps(NOTE), json.dumps(NOTE), json.dumps(NOTE)))
+    """ % (json.dumps(NOTE_TEXT), json.dumps(NOTE), json.dumps(NOTE), "0" if os.environ.get("TCR_MUTE") else "1", json.dumps(NOTE)))
 
 
 def start_note(wait_playing=True, limit=60000):
@@ -188,15 +192,18 @@ def check_edit():
 
 
 def check_rerecord():
-    """The re-record button replaces a chapter's recording."""
+    """The re-record button replaces a chapter's recording; the old one stays until then."""
     r = js("""
-      const s = T.P().session;
-      s.rerecord(1);
-      await T.until(() => !T.state().chapters[1].cached, 3000, 'recording dropped');
-      await T.until(() => T.state().chapters[1].cached, 60000, 'recorded again');
-      return T.state().chapters[1];
+      const p = T.P(); const hash = p.session.chapters[1].hash;
+      let saved = false, missing = false;
+      const off = p.recorder.addListener({ onChange: (h, event) => { if (h === hash && event === 'saved') saved = true; } });
+      try {
+        p.session.rerecord(1);
+        await T.until(async () => { missing ||= !(await p.cache.get(hash)); return saved; }, 60000, 'recorded again');
+      } finally { off(); }
+      return { ...T.state().chapters[1], missing };
     """)
-    assert r["cached"] and r["duration"] > 1, r
+    assert r["cached"] and r["duration"] > 1 and not r["missing"], r
     return "chapter recorded again on request"
 
 
@@ -341,6 +348,14 @@ class MockSpeechServer(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if self.path.endswith("/realtime/client_secrets"):
+            payload = json.dumps({"value": "ek_e2e"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if body.get("voice") == "broken":
             payload = json.dumps({"error": {"message": "Unknown voice 'broken'"}}).encode()
             self.send_response(400)
@@ -360,8 +375,162 @@ class MockSpeechServer(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(wav)
 
+    # --- OpenAI's Realtime API: just enough of a WebSocket server for one client
+
+    def do_GET(self):
+        MockSpeechServer.requests.append({"path": self.path, "protocols": self.headers.get("Sec-WebSocket-Protocol"), "body": {}})
+        accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.wfile.write(
+            f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: realtime\r\n\r\n".encode()
+        )
+        while True:
+            try:
+                message = self._receive()
+            except OSError:  # the plugin hung up in the middle of an answer
+                message = None
+            if message is None:
+                MockSpeechServer.requests.append({"path": "closed", "body": {}})
+                self.close_connection = True
+                return
+            text = message["response"]["input"][0]["content"][0]["text"]
+            passage = text.split("<passage>\n", 1)[1].rsplit("\n</passage>", 1)[0]
+            asked = [q for q in MockSpeechServer.requests if q["body"].get("passage") == passage]
+            MockSpeechServer.requests.append({"path": "say", "body": {"passage": passage, "conversation": message["response"]["conversation"], "limit": message["response"]["max_output_tokens"]}})
+            # Like the real model now and then: the first try at this passage is an answer, not a reading.
+            spoken = "I am sorry, I cannot help with that." if "The second chapter" in passage and not asked else passage
+            tone = b"".join(struct.pack("<h", 4000 if (i // 50) % 2 else -4000) for i in range(int(24000 * max(0.6, len(passage) / 40))))
+            if "apples" in passage and asked:
+                select.select([self.connection], [], [], 10)  # takes its time, unless the plugin hangs up
+            for start in range(0, len(tone), 24000):
+                self._send({"type": "response.output_audio.delta", "delta": base64.b64encode(tone[start:start + 24000]).decode()})
+            self._send({"type": "response.output_audio_transcript.done", "transcript": spoken})
+            self._send({"type": "response.done", "response": {"status": "completed"}})
+
+    def _send(self, event):
+        data = json.dumps(event).encode()
+        size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data)) if len(data) < 65536 else b"\x7f" + struct.pack(">Q", len(data))
+        try:
+            self.wfile.write(b"\x81" + size + data)
+        except OSError:
+            pass  # the plugin hung up; the next _receive notices
+
+    def _receive(self):
+        """The next JSON message from the client, or None when it hangs up."""
+        head = self.rfile.read(2)
+        if len(head) < 2 or head[0] & 0x0F == 8:
+            return None
+        size = head[1] & 0x7F
+        if size == 126:
+            size = struct.unpack(">H", self.rfile.read(2))[0]
+        elif size == 127:
+            size = struct.unpack(">Q", self.rfile.read(8))[0]
+        mask = self.rfile.read(4)
+        return json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(size))))
+
     def log_message(self, *args):
         pass
+
+
+def check_openai_voice():
+    """OpenAI's own voice: pass fetched with the key, passages read over the socket, an answer instead of a reading thrown away."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", MOCK_PORT), MockSpeechServer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    MockSpeechServer.requests.clear()
+    try:
+        r = js("""
+          const p = T.P();
+          await T.stop();
+          const keep = JSON.parse(JSON.stringify(p.settings.openaiRealtime));
+          app.secretStorage.setSecret('tcr-e2e-openai', 'sk-e2e');
+          // The plugin sends an OpenAI key to OpenAI only, so the mock has to take the place of that check.
+          const engine = p.engines.openaiRealtime;
+          const mock = 'http://127.0.0.1:%d/v1';
+          engine.address = () => mock;
+          p.settings.engine = 'openaiRealtime';
+          p.settings.openaiRealtime = { ...keep, voice: 'marin', keyName: 'tcr-e2e-openai' };
+          p.settings.recordAhead = 'all';
+          await p.saveSettings();
+          await p.cache.clear();
+          try {
+            await T.openNote(%s);
+            await p.readNoteAloud();
+            await T.until(T.playing, 20000, 'the OpenAI voice to play');
+            await T.until(() => T.state().chapters.every(c => c.cached), 30000, 'all chapters recorded over the socket');
+            const good = T.state();
+            const notice = (text, label) => T.until(() => [...document.querySelectorAll('.notice')].map(n => n.textContent).find(t => t.includes(text)), 10000, label);
+
+            // A re-recording that fails says so and leaves the old recording alone.
+            const alpha = p.session.chapters[1];
+            const before = (await p.cache.get(alpha.hash)).byteLength;
+            engine.address = () => 'http://127.0.0.1:9/v1';
+            p.session.rerecord(1);
+            await notice('Could not reach OpenAI', 'the failed re-recording to be reported');
+            const kept = alpha.cached && (await p.cache.get(alpha.hash))?.byteLength === before;
+            engine.address = () => mock;
+            await T.stop();
+
+            // Skipping from the first chapter to the last: the one in between is being recorded ahead
+            // (the mock takes its time with it) and has to be given up, not finished and billed later.
+            p.settings.recordAhead = 'auto';
+            p.settings.positions = {};  // from the first chapter, not from where an earlier check stopped
+            await p.cache.clear();
+            await p.readNoteAloud();
+            await T.until(() => T.playing() && p.recorder.jobs.get(p.session.chapters[1].hash)?.pieces.length > 0, 20000, 'the next chapter to be recorded ahead');
+            p.session.play(3);
+            await T.until(() => T.state().idx === 3 && T.playing(), 20000, 'the last chapter to play');
+            await T.sleep(3000);
+            const skipped = T.state().chapters.map(c => c.cached || c.recording);
+            await T.stop();
+
+            p.settings.openaiRealtime.keyName = '';
+            p.settings.showNotices = true;
+            await p.cache.clear();
+            await p.saveSettings();
+            await p.readNoteAloud();
+            const missingKey = await notice('OpenAI API key', 'missing key notice');
+
+            // Anything but OpenAI gets neither the key nor the text.
+            delete engine.address;
+            p.settings.openaiRealtime.keyName = 'tcr-e2e-openai';
+            p.settings.openaiRealtime.baseUrl = mock;
+            await T.stop();
+            await p.readNoteAloud();
+            await notice("not one of OpenAI's", 'the foreign address to be refused');
+            return { good, kept, skipped, notice: missingKey };
+          } finally {
+            await T.stop();
+            delete engine.address;
+            app.secretStorage.deleteSecret('tcr-e2e-openai');
+            p.settings.showNotices = false; p.settings.recordAhead = 'auto';
+            p.settings.openaiRealtime = keep; p.settings.engine = 'builtin';
+            await p.saveSettings();
+            await p.cache.clear();
+          }
+        """ % (MOCK_PORT, json.dumps(NOTE)))
+    finally:
+        server.shutdown()
+        server.server_close()
+    seen = MockSpeechServer.requests
+    passes = [q for q in seen if q["path"].endswith("/realtime/client_secrets")]
+    sockets = [q for q in seen if q["path"].startswith("/v1/realtime?")]
+    said = [q["body"] for q in seen if q["path"] == "say"]
+    assert passes and all(q["auth"] == "Bearer sk-e2e" for q in passes), passes
+    session = passes[0]["body"]["session"]
+    assert session["model"] == "gpt-realtime-2.1-mini" and session["audio"]["output"]["voice"] == "marin", session
+    assert all("sk-e2e" not in q["protocols"] and "ek_e2e" in q["protocols"] for q in sockets), sockets
+    assert all(b["conversation"] == "none" for b in said), said
+    assert r["kept"], "a failed re-recording cost the old recording"
+    assert r["skipped"][1:3] == [False, False] and r["skipped"][3], f"skipped chapters were recorded: {r['skipped']}"
+    # What is asked for is what OpenAI bills. First listen: every passage once, the refused one twice. After
+    # the skip: the opening and the last chapter again, and the start of the one that was given up.
+    asked = [b["passage"] for b in said]
+    count = lambda words: sum(words in p for p in asked)
+    assert [count(w) for w in ("Opening words", "apples", "The second chapter", "the last one")] == [2, 2, 2, 2], asked
+    assert len(asked) == 9 + 6, asked  # headings are passages of their own
+    assert all(isinstance(b["limit"], int) and b["limit"] < 4096 for b in said), said
+    assert len([q for q in seen if q["path"] == "closed"]) == len(sockets), "a connection was left open"
+    return f"4 chapters, refusal retried, failed re-recording keeps the old one, skipped chapter given up, missing key shown as: {r['notice'][:60]}"
 
 
 def check_openai_compatible():
@@ -487,7 +656,7 @@ def check_settings_page():
       const p = T.P();
       app.setting.open(); app.setting.openTabById('tts-chapter-reader');
       const seen = {};
-      for (const engine of ['builtin', 'system', 'openai', 'gemini']) {
+      for (const engine of ['builtin', 'system', 'openaiRealtime', 'gemini', 'openai']) {
         p.settings.engine = engine;
         app.setting.activeTab.display();
         await T.sleep(400);
@@ -499,10 +668,12 @@ def check_settings_page():
     """)
     assert "Voice files" in r["builtin"] and "Run on" in r["builtin"], r["builtin"]
     assert "Server address" in r["openai"] and "API key" in r["openai"], r["openai"]
-    assert "API key" in r["gemini"], r["gemini"]
+    for engine in ("gemini", "openaiRealtime"):
+        assert all(name in r[engine] for name in ("API key", "Speaker", "Model")), r[engine]
+        assert "Server address" not in r[engine], r[engine]
     for names in r.values():
         assert "Chapters" in names and "Player" in names and "Saved recordings" in names, names
-    return "settings page drew for all four voices"
+    return "settings page drew for all five voices"
 
 
 def check_download():
@@ -539,7 +710,8 @@ CHECKS = {
     "selection": check_selection,
     "system": check_system_voice,
     "cpu": check_cpu,
-    "openai": check_openai_compatible,
+    "server": check_openai_compatible,
+    "openai": check_openai_voice,
     "translate": check_translate,
     "settings": check_settings_page,
 }
@@ -562,7 +734,7 @@ def main():
         js("""
           await T.stop(); app.setting.close();
           const f = app.vault.getFileByPath(%s); if (f) await app.vault.delete(f);
-          const p = T.P(); p.settings.showNotices = true; p.settings.chapterFlags = {}; await p.saveSettings();
+          const p = T.P(); p.settings.showNotices = true; p.settings.chapterFlags = {}; p.settings.volume = 1; await p.saveSettings();
           return true;
         """ % json.dumps(NOTE))
     except Exception as e:

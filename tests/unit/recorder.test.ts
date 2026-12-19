@@ -178,6 +178,43 @@ test('closing a note withdraws its background recordings but not other notes', a
   await b1.done;
 });
 
+test('skipping ahead withdraws what the old place needed, but not what was asked for by hand', async () => {
+  const { engine, recorder, request, owner } = setup();
+  const listening = recorder.request(request('1'), 'now');
+  recorder.request(request('2'), 'ahead');
+  const byHand = recorder.request(request('5'), 'soon');
+  const otherNote = recorder.request(request('other', {}), 'ahead');
+  await tick();
+  // The listener jumps from chapter 1 to chapter 10.
+  recorder.dropObsolete(owner, ['10', '11']);
+  recorder.request(request('10'), 'now');
+  recorder.request(request('11'), 'ahead');
+  await assert.rejects(listening.done, JobCancelled);
+  await tick();
+  for (const name of ['10', '5', 'other', '11']) {
+    engine.finish(name, 1);
+    await tick();
+  }
+  await Promise.all([byHand.done, otherNote.done]);
+  assert.ok(!engine.started.includes('2'));
+  assert.equal(engine.started.filter((name) => name === '1').length, 1);
+});
+
+test('an interrupted recording that was asked for by hand stays next in line and cannot become obsolete', async () => {
+  const { engine, recorder, request, owner } = setup();
+  const byHand = recorder.request(request('export'), 'soon');
+  recorder.request(request('background'), 'ahead');
+  await tick();
+  recorder.request(request('wanted'), 'now');
+  await tick();
+  recorder.dropObsolete(owner, ['wanted']);
+  engine.finish('wanted', 1);
+  await tick();
+  assert.deepEqual(engine.started, ['export', 'wanted', 'export']);
+  engine.finish('export', 1);
+  await byHand.done;
+});
+
 // ---------------------------------------------------------------- WAV decoding
 
 function wav({ rate = 24000, channels = 1, samples = [0, 1000, -1000], openSizes = false, bits = 16 } = {}): ArrayBuffer {
@@ -243,5 +280,6 @@ test('a recording whose save fails is handed over but not announced as saved', a
   const request: RecordingRequest = { hash: 'h-fail', label: 'x', segments: [{ text: 'a', pauseMs: 0 }], engine, owner: {} };
   const result = await recorder.request(request, 'now').done;
   assert.equal(result.audio.byteLength, 8);
+  assert.equal(result.saved, false);
   assert.deepEqual(events, ['started', 'dropped']);
 });

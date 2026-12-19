@@ -67,7 +67,7 @@ export class VoiceSetupModal extends Modal {
 
     contentEl.createEl('p', {
       cls: 'tcr-muted',
-      text: 'You can change this at any time in the plugin settings. There you can also connect your own voice server or a Google Gemini API key.',
+      text: 'You can change this at any time in the plugin settings. There you can also use OpenAI or Google Gemini with your own API key, or connect your own voice server.',
     });
   }
 

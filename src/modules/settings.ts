@@ -29,7 +29,8 @@ const TRANSLATION_MODE_LABELS: Record<TranslationMode, string> = {
 const TRANSLATION_VOICE_LABELS: Record<EngineId, string> = {
   builtin: 'Natural voice',
   system: 'System voice',
-  openai: 'Own server or OpenAI voice',
+  openai: 'Own server voice',
+  openaiRealtime: 'OpenAI voice',
   gemini: 'Google Gemini voice',
   kokoroServer: 'Kokoro server voice',
 };
@@ -37,7 +38,8 @@ const TRANSLATION_VOICE_LABELS: Record<EngineId, string> = {
 const ENGINE_LABELS: Record<EngineId, string> = {
   builtin: 'Natural voice (runs on this computer)',
   system: 'System voice',
-  openai: 'Own server or OpenAI (OpenAI-compatible)',
+  openai: 'Own server (OpenAI-compatible)',
+  openaiRealtime: 'OpenAI (own API key)',
   gemini: 'Google Gemini (own API key)',
   kokoroServer: 'Kokoro server (document reader)',
 };
@@ -45,17 +47,20 @@ const ENGINE_LABELS: Record<EngineId, string> = {
 const ENGINE_NOTES: Record<EngineId, string> = {
   builtin: 'Sounds human, works offline and costs nothing. English only.',
   system: 'The voice built into your computer. Works at once and in any language it speaks, but nothing is recorded: no seeking, no saved chapters.',
-  openai: 'Any server with the OpenAI speech API: one you run yourself (for example Kokoro-FastAPI) or OpenAI with your own API key.',
+  openai: 'A voice server you run yourself or rent, with the OpenAI speech API, for example Kokoro-FastAPI.',
+  openaiRealtime: 'OpenAI\'s voices in many languages, with your own API key. OpenAI bills you for what you record.',
   gemini: 'Google\'s voices in over 100 languages, with your own API key. Google bills you for what you record.',
   kokoroServer: 'Your own Kokoro server with the document-reader protocol.',
 };
 
-/** Ready-made values for the OpenAI-compatible engine. */
-const OPENAI_PRESETS: Record<string, { label: string; baseUrl: string; model: string; voice: string }> = {
-  openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-tts', voice: 'alloy' },
-  kokoroFastApi: { label: 'Kokoro-FastAPI on this computer', baseUrl: 'http://localhost:8880/v1', model: 'kokoro', voice: 'af_heart' },
-};
+/** The voices people pick from, in the order of the dropdown. */
+const ENGINES: EngineId[] = ['builtin', 'system', 'openaiRealtime', 'gemini', 'openai'];
 
+/** Voices from a company, used with the person's own API key. */
+const CLOUD_VOICES = {
+  openaiRealtime: { name: 'OpenAI', keyFrom: 'the OpenAI platform (platform.openai.com)' },
+  gemini: { name: 'Google', keyFrom: 'Google AI Studio' },
+} as const;
 
 const RECORD_AHEAD_LABELS: Record<RecordAhead, string> = {
   auto: 'Automatic',
@@ -93,6 +98,10 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
 
   private get settings(): PluginSettings {
     return this.plugin.settings;
+  }
+
+  private engineIds(): EngineId[] {
+    return this.settings.personalOptions ? [...ENGINES, 'kokoroServer'] : ENGINES;
   }
 
   private async save(): Promise<void> {
@@ -139,7 +148,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
   getSettingDefinitions(): SettingDefinitionItem[] {
     const s = this.settings;
     const engineOptions: Record<string, string> = {};
-    for (const id of ['builtin', 'system', 'openai', 'gemini', ...(s.personalOptions ? ['kokoroServer'] : [])] as EngineId[]) {
+    for (const id of this.engineIds()) {
       engineOptions[id] = ENGINE_LABELS[id];
     }
     const cacheOptions: Record<string, string> = {};
@@ -154,7 +163,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
         type: 'group',
         heading: 'Voice',
         items: [
-          { name: 'Voice', desc: 'Which voice reads your notes. Each one is explained below.', control: { type: 'dropdown', key: 'engine', options: engineOptions } },
+          { name: 'Voice', desc: ENGINE_NOTES[s.engine], control: { type: 'dropdown', key: 'engine', options: engineOptions } },
           {
             name: 'Voice settings',
             aliases: ['download', 'speaker', 'API key', 'server address', 'natural voice', 'system voice', 'Gemini', 'OpenAI', 'Kokoro', 'graphics card', 'processor'],
@@ -286,7 +295,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
       default:
         this.assign(key, value);
     }
-    if (key === 'engine' || key === 'builtinVoice' || key === 'systemVoice' || key.startsWith('openai.') || key.startsWith('gemini.')) this.plugin.dropRecordings();
+    if (key === 'engine' || key === 'builtinVoice' || key === 'systemVoice' || key.startsWith('openai.') || key.startsWith('openaiRealtime.') || key.startsWith('gemini.')) this.plugin.dropRecordings();
     await this.save();
     if (key === 'showStatusBarButton') {
       if (value) this.plugin.uiManager.initializeStatusBar();
@@ -389,9 +398,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
       .setName('Voice')
       .setDesc(ENGINE_NOTES[engine])
       .addDropdown((dropdown) => {
-        const ids: EngineId[] = ['builtin', 'system', 'openai', 'gemini'];
-        if (this.settings.personalOptions) ids.push('kokoroServer');
-        for (const id of ids) dropdown.addOption(id, ENGINE_LABELS[id]);
+        for (const id of this.engineIds()) dropdown.addOption(id, ENGINE_LABELS[id]);
         dropdown.setValue(engine).onChange(async (value) => {
           this.settings.engine = value as EngineId;
           this.settings.voiceChosen = true;
@@ -413,8 +420,8 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
     const engine = this.settings.engine;
     if (engine === 'builtin') this.drawBuiltin(containerEl, installed);
     if (engine === 'system') this.drawSystem(containerEl);
-    if (engine === 'openai') this.drawOpenAi(containerEl);
-    if (engine === 'gemini') this.drawGemini(containerEl);
+    if (engine === 'openai') this.drawOwnServer(containerEl);
+    if (engine === 'openaiRealtime' || engine === 'gemini') this.drawCloudVoice(containerEl, engine);
     if (engine === 'kokoroServer') this.drawKokoroServer(containerEl);
   }
 
@@ -515,36 +522,33 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
     new VoicePickerModal(this.app, this.plugin, engine, () => this.redraw()).open();
   }
 
-  private drawOpenAi(containerEl: HTMLElement): void {
+  private drawOwnServer(containerEl: HTMLElement): void {
     const s = this.settings.openai;
+    const usual = DEFAULT_SETTINGS.openai;
 
-    new Setting(containerEl)
-      .setName('Quick setup')
-      .setDesc('Fills in the fields below for a common setup.')
-      .addDropdown((dropdown) => {
-        dropdown.addOption('', 'Choose…');
-        for (const [id, preset] of Object.entries(OPENAI_PRESETS)) dropdown.addOption(id, preset.label);
-        dropdown.onChange(async (value) => {
-          const preset = OPENAI_PRESETS[value];
-          if (!preset) return;
-          s.baseUrl = preset.baseUrl;
-          s.model = preset.model;
-          s.voice = preset.voice;
-          await this.save();
-          this.redraw();
-        });
-      });
+    if (s.baseUrl !== usual.baseUrl || s.model !== usual.model) {
+      new Setting(containerEl)
+        .setName('Kokoro-FastAPI on this computer')
+        .setDesc('Fills in the fields below for this free voice server.')
+        .addButton((button) =>
+          button.setButtonText('Fill in').onClick(async () => {
+            Object.assign(s, { baseUrl: usual.baseUrl, model: usual.model, voice: usual.voice });
+            await this.voiceChanged();
+            this.redraw();
+          }),
+        );
+    }
 
     new Setting(containerEl)
       .setName('Server address')
       .setDesc('The address up to and including /v1.')
       .addText((text) =>
         text
-          .setPlaceholder(OPENAI_PRESETS.openai.baseUrl)
+          .setPlaceholder(usual.baseUrl)
           .setValue(s.baseUrl)
           .onChange(async (value) => {
             s.baseUrl = value.trim();
-            await this.save();
+            await this.voiceChanged();
           }),
       );
 
@@ -561,27 +565,28 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName('Model').addText((text) =>
       text.setValue(s.model).onChange(async (value) => {
         s.model = value.trim();
-        await this.save();
+        await this.voiceChanged();
       }),
     );
 
     new Setting(containerEl)
       .setName('Speaker')
-      .setDesc('The voice name as the server knows it, for example alloy (OpenAI) or af_heart (Kokoro).')
+      .setDesc('The voice name as the server knows it, for example af_heart (Kokoro).')
       .addText((text) =>
         text.setValue(s.voice).onChange(async (value) => {
           s.voice = value.trim();
-          await this.save();
+          await this.voiceChanged();
         }),
       );
   }
 
-  private drawGemini(containerEl: HTMLElement): void {
-    const s = this.settings.gemini;
+  private drawCloudVoice(containerEl: HTMLElement, engine: keyof typeof CLOUD_VOICES): void {
+    const s = this.settings[engine];
+    const { name, keyFrom } = CLOUD_VOICES[engine];
 
     new Setting(containerEl)
       .setName('API key')
-      .setDesc('Your key from Google AI Studio. Kept in Obsidian\'s secret storage, not in this plugin\'s settings file.')
+      .setDesc(`Your key from ${keyFrom}. Kept in Obsidian's secret storage, not in this plugin's settings file.`)
       .addComponent((el) =>
         new SecretComponent(this.app, el).setValue(s.keyName).onChange(async (value) => {
           s.keyName = value;
@@ -591,25 +596,41 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Speaker')
-      .setDesc('The button next to it plays each speaker and lets you star favorites. Google bills the samples.')
+      .setDesc(`The button next to it plays each speaker and lets you star favorites. ${name} bills the samples.`)
       .addDropdown((dropdown) => {
-        this.speakerOptions('gemini', dropdown);
+        this.speakerOptions(engine, dropdown);
         dropdown.setValue(s.voice).onChange(async (value) => {
           s.voice = value;
           await this.voiceChanged();
         });
       })
-      .addButton((button) => button.setButtonText('Choose').onClick(() => this.openPicker('gemini')));
+      .addButton((button) => button.setButtonText('Choose').onClick(() => this.openPicker(engine)));
 
     new Setting(containerEl)
       .setName('Model')
-      .setDesc('Change this only if Google renames its speech models.')
+      .setDesc(`Change this only if ${name} renames its speech models.`)
       .addText((text) =>
         text.setValue(s.model).onChange(async (value) => {
-          s.model = value.trim();
-          await this.save();
+          s.model = value.trim() || DEFAULT_SETTINGS[engine].model;
+          await this.voiceChanged();
         }),
       );
+
+    if (engine === 'openaiRealtime') {
+      const usual = DEFAULT_SETTINGS.openaiRealtime.baseUrl;
+      new Setting(containerEl)
+        .setName('OpenAI address')
+        .setDesc('Change this only if your OpenAI project stores its data in a certain region and has an address of its own.')
+        .addText((text) =>
+          text
+            .setPlaceholder(usual)
+            .setValue(this.settings.openaiRealtime.baseUrl)
+            .onChange(async (value) => {
+              this.settings.openaiRealtime.baseUrl = value.trim() || usual;
+              await this.voiceChanged();
+            }),
+        );
+    }
   }
 
   private drawKokoroServer(containerEl: HTMLElement): void {
@@ -619,13 +640,13 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
         .setValue(this.settings.kokoroServerUrl)
         .onChange(async (value) => {
           this.settings.kokoroServerUrl = value.trim();
-          await this.save();
+          await this.voiceChanged();
         }),
     );
     new Setting(containerEl).setName('Speaker').addText((text) =>
       text.setValue(this.settings.kokoroServerVoice).onChange(async (value) => {
         this.settings.kokoroServerVoice = value.trim();
-        await this.save();
+        await this.voiceChanged();
       }),
     );
   }
@@ -720,7 +741,7 @@ export class TtsChapterReaderSettingTab extends PluginSettingTab {
       );
       new Setting(containerEl)
         .setName('API key')
-        .setDesc('Leave empty to use the key of the OpenAI voice. Stored in Obsidian\'s secret storage, not in the vault.')
+        .setDesc('Leave empty to use the key from the voice settings. Stored in Obsidian\'s secret storage, not in the vault.')
         .addComponent((el) =>
           new SecretComponent(this.app, el).setValue(t.openai.keyName).onChange(async (value) => {
             t.openai.keyName = value;

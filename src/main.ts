@@ -3,11 +3,11 @@ import { AudioCache } from './modules/audio-cache';
 import { AudioPlaybackManager } from './modules/audio-playback';
 import { isBuiltinVoiceInstalled } from './modules/builtin-voice';
 import { ChapterSession, LocalChapterSession, TranslationSetup } from './modules/chapters';
-import { BuiltinEngine, Engine, GeminiEngine, KokoroServerEngine, OpenAiCompatibleEngine, cpuThreads } from './modules/engines';
+import { BuiltinEngine, Engine, GeminiEngine, KokoroServerEngine, OpenAiCompatibleEngine, OpenAiVoiceEngine, cpuThreads } from './modules/engines';
 import { ModelDownload } from './modules/translation-store';
 import { ReadingMarker, editorView, readingMarkerExtension } from './modules/reading-marker';
 import { isBuiltinVoice } from './modules/builtin-voice';
-import { SAMPLE_TEXT } from './modules/voices';
+import { SAMPLE_TEXT, currentSpeaker, voiceOptions } from './modules/voices';
 import type { EngineId } from './modules/settings-data';
 import { GeminiTranslator, LocalTranslator, OpenAiTranslator, Translator } from './modules/translators';
 import { TranslationModal } from './ui/TranslationModal';
@@ -17,7 +17,7 @@ import { JobCancelled } from './modules/tts-worker-client';
 import { Recorder } from './modules/recorder';
 import { RemoteChapterSession } from './modules/remote-chapters';
 import { TtsChapterReaderSettingTab } from './modules/settings';
-import { ChapterFlags, PluginSettings, mergeSettings } from './modules/settings-data';
+import { ChapterFlags, PluginSettings, mergeSettings, usesRetiredOpenAiVoice } from './modules/settings-data';
 import { TtsWorkerClient } from './modules/tts-worker-client';
 import { UIManager } from './modules/ui-components';
 import { VoiceDownload } from './modules/voice-download';
@@ -42,7 +42,7 @@ export default class TtsChapterReaderPlugin extends Plugin {
 
   private worker = new TtsWorkerClient();
   /** What the session being read overrides: a note's `tts-voice`/`tts-speed`/`tts-lang`, or the speaker of a sample. */
-  private noteOverrides: { builtinVoice?: string; geminiVoice?: string; systemVoice?: string; speed?: number; lang?: string } = {};
+  private noteOverrides: { builtinVoice?: string; geminiVoice?: string; openaiVoice?: string; systemVoice?: string; speed?: number; lang?: string } = {};
   private lastPositionSave = 0;
   /** The note was read to the end and the player is only open for a replay. */
   private readingDone = false;
@@ -51,13 +51,23 @@ export default class TtsChapterReaderPlugin extends Plugin {
   /** False once the plugin unloads, so late dialog callbacks do nothing. */
   alive = true;
   private recorder: Recorder;
-  private engines: Record<'builtin' | 'openai' | 'gemini' | 'kokoroServer', Engine>;
+  private engines: Record<'builtin' | 'openai' | 'openaiRealtime' | 'gemini' | 'kokoroServer', Engine>;
   private translators: Record<'local' | 'gemini' | 'openai', Translator>;
   private session: ChapterSession | null = null;
   private sessionFile: TFile | null = null;
 
   async onload() {
-    this.settings = mergeSettings((await this.loadData()) as Partial<PluginSettings> | null);
+    const saved = (await this.loadData()) as Partial<PluginSettings> | null;
+    this.settings = mergeSettings(saved);
+    if (usesRetiredOpenAiVoice(saved)) {
+      await this.saveData(this.settings);
+      const id = currentSpeaker(this.settings, 'openaiRealtime');
+      const speaker = voiceOptions('openaiRealtime').find((v) => v.id === id)?.label ?? id;
+      new Notice(
+        `OpenAI is switching off its old speech models. TTS Chapter Reader now reads with OpenAI's new voice model (speaker: ${speaker}) and the same API key. Chapters you play again are recorded once more.`,
+        20000,
+      );
+    }
 
     this.cache = new AudioCache(() => this.settings.cacheLimitMb);
     this.recorder = new Recorder(this.cache);
@@ -65,6 +75,7 @@ export default class TtsChapterReaderPlugin extends Plugin {
     this.engines = {
       builtin: new BuiltinEngine(this.worker, getSettings),
       openai: new OpenAiCompatibleEngine(this.worker, this.app, getSettings),
+      openaiRealtime: new OpenAiVoiceEngine(this.worker, this.app, getSettings),
       gemini: new GeminiEngine(this.worker, this.app, getSettings),
       kokoroServer: new KokoroServerEngine(this.worker, getSettings),
     };
@@ -535,11 +546,12 @@ export default class TtsChapterReaderPlugin extends Plugin {
   /** The settings with the session's speaker overrides laid over them (a note's `tts-voice`, or a sample). */
   private effectiveSettings(): PluginSettings {
     const o = this.noteOverrides;
-    if (!o.builtinVoice && !o.geminiVoice) return this.settings;
+    if (!o.builtinVoice && !o.geminiVoice && !o.openaiVoice) return this.settings;
     return {
       ...this.settings,
       builtinVoice: o.builtinVoice ?? this.settings.builtinVoice,
       gemini: o.geminiVoice ? { ...this.settings.gemini, voice: o.geminiVoice } : this.settings.gemini,
+      openaiRealtime: o.openaiVoice ? { ...this.settings.openaiRealtime, voice: o.openaiVoice } : this.settings.openaiRealtime,
     };
   }
 
@@ -549,6 +561,7 @@ export default class TtsChapterReaderPlugin extends Plugin {
     const overrides: typeof this.noteOverrides = {};
     if (engine === 'builtin' && speaker !== undefined) overrides.builtinVoice = speaker;
     if (engine === 'gemini' && speaker !== undefined) overrides.geminiVoice = speaker;
+    if (engine === 'openaiRealtime' && speaker !== undefined) overrides.openaiVoice = speaker;
     if (engine === 'system' && speaker !== undefined) overrides.systemVoice = speaker;
     await this.readText(SAMPLE_TEXT, 'Voice sample', overrides);
   }

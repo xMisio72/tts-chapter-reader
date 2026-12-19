@@ -1,4 +1,5 @@
 import { BUILTIN_VOICES } from './builtin-voice';
+import { OPENAI_VOICES } from './settings-data';
 import type { EngineId, PluginSettings } from './settings-data';
 
 /**
@@ -28,6 +29,8 @@ export function voiceOptions(engine: EngineId): VoiceOption[] {
       return BUILTIN_VOICES.map((v) => ({ id: v.id, label: `${v.name} (${v.accent}, ${v.gender})` }));
     case 'gemini':
       return GEMINI_VOICES.map((v) => ({ id: v, label: v }));
+    case 'openaiRealtime':
+      return OPENAI_VOICES.map((v) => ({ id: v, label: v[0].toUpperCase() + v.slice(1) }));
     case 'system': {
       const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
       // A voice the operating system fetches from a service is marked, since the text leaves the computer then.
@@ -47,6 +50,7 @@ export function currentSpeaker(settings: PluginSettings, engine: EngineId): stri
   if (engine === 'gemini') return settings.gemini.voice;
   if (engine === 'system') return settings.systemVoice;
   if (engine === 'openai') return settings.openai.voice;
+  if (engine === 'openaiRealtime') return settings.openaiRealtime.voice;
   return settings.kokoroServerVoice;
 }
 
@@ -55,6 +59,7 @@ export function setSpeaker(settings: PluginSettings, engine: EngineId, id: strin
   else if (engine === 'gemini') settings.gemini.voice = id;
   else if (engine === 'system') settings.systemVoice = id;
   else if (engine === 'openai') settings.openai.voice = id;
+  else if (engine === 'openaiRealtime') settings.openaiRealtime.voice = id;
   else settings.kokoroServerVoice = id;
 }
 

@@ -32,12 +32,21 @@ export interface Recording {
   hash: string;
   /** Receive every piece of the MP3 stream, those already made included. */
   subscribe(listener: (piece: ArrayBuffer, seconds: number, segment: number) => void): () => void;
-  /** The finished recording. */
-  done: Promise<{ audio: ArrayBuffer; seconds: number; marks: SegmentMark[] }>;
+  done: Promise<Finished>;
+}
+
+export interface Finished {
+  audio: ArrayBuffer;
+  seconds: number;
+  marks: SegmentMark[];
+  /** False when it could not be written to the storage (disk full, for example). */
+  saved: boolean;
 }
 
 interface Job extends RecordingRequest {
   urgency: Urgency;
+  /** Somebody asked for this recording itself (re-record, export), not just to listen. */
+  byHand: boolean;
   /** 'saving' = recorded, being written to the cache; it cannot be interrupted any more. */
   state: 'queued' | 'running' | 'saving';
   pieces: ArrayBuffer[];
@@ -47,7 +56,7 @@ interface Job extends RecordingRequest {
   cancel: CancelToken;
   /** Bumped on every restart so subscribers can drop what they had. */
   attempt: number;
-  resolve: (result: { audio: ArrayBuffer; seconds: number; marks: SegmentMark[] }) => void;
+  resolve: (result: Finished) => void;
   reject: (error: Error) => void;
   handle: Recording;
 }
@@ -97,13 +106,14 @@ export class Recorder {
     if (existing) {
       if (RANK[urgency] < RANK[existing.urgency]) existing.urgency = urgency;
       if (urgency === 'now') existing.owner = request.owner;
+      if (urgency === 'soon') existing.byHand = true;
       this.schedule();
       return existing.handle;
     }
 
     let resolve!: Job['resolve'];
     let reject!: Job['reject'];
-    const done = new Promise<{ audio: ArrayBuffer; seconds: number; marks: SegmentMark[] }>((res, rej) => {
+    const done = new Promise<Finished>((res, rej) => {
       resolve = res;
       reject = rej;
     });
@@ -114,6 +124,7 @@ export class Recorder {
     const job: Job = {
       ...request,
       urgency,
+      byHand: urgency === 'soon',
       state: 'queued',
       pieces: [],
       marks: [],
@@ -142,6 +153,15 @@ export class Recorder {
   dropOwner(owner: object): void {
     for (const job of [...this.jobs.values()]) {
       if (job.owner !== owner) continue;
+      this.drop(job);
+    }
+    this.schedule();
+  }
+
+  /** Withdraw what this note no longer needs: everything but these texts and what was asked for by hand. */
+  dropObsolete(owner: object, keep: string[]): void {
+    for (const job of [...this.jobs.values()]) {
+      if (job.owner !== owner || job.byHand || job.state === 'saving' || keep.includes(job.hash)) continue;
       this.drop(job);
     }
     this.schedule();
@@ -195,9 +215,9 @@ export class Recorder {
       const interrupted = this.running;
       this.running = null;
       this.interrupt(interrupted);
-      // Back in the queue as background work; it starts over later.
+      // Back in the queue; it starts over later.
       interrupted.state = 'queued';
-      interrupted.urgency = 'ahead';
+      interrupted.urgency = interrupted.byHand ? 'soon' : 'ahead';
       interrupted.pieces = [];
       interrupted.marks = [];
       interrupted.seconds = 0;
@@ -246,7 +266,7 @@ export class Recorder {
       }
       if (this.jobs.get(job.hash) === job) this.jobs.delete(job.hash);
       if (this.running === job) this.running = null;
-      job.resolve({ audio, seconds, marks });
+      job.resolve({ audio, seconds, marks, saved });
       if (saved) this.emit(job.hash, 'saved', { seconds, marks });
       else this.emit(job.hash, 'dropped');
     } catch (e) {
